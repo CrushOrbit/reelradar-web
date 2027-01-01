@@ -22,6 +22,20 @@
  *   Listicle/roundup titles in the web pool are
  *   blocked unless the AMODB catalogue validates
  *   them as real productions with that exact title.
+ *   The surviving pool is deep-read: up to four
+ *   result pages are fetched and their most
+ *   plot-relevant text replaces the bare snippet as
+ *   evidence for both the AI filter and the scoring
+ *   path. A Google-first winner is then checked
+ *   against that plot text (verifiedByPlot) before
+ *   it is presented.
+ * - Answer memory: a curated JSON file
+ *   (answer-memory.json, edited by hand in commits —
+ *   the function never writes it) of previously
+ *   verified clue signatures. A text search whose
+ *   concepts and keywords cover a signature is
+ *   answered from memory when the catalogue still
+ *   validates the title.
  * - Optional second AI via an OpenAI-compatible API
  *   identifying from the clues alone
  * - Plot-aware AMODB catalogue matcher over the
@@ -38,6 +52,8 @@
  * ALT_AI_BASE_URL (optional, default Groq)
  * ALT_AI_MODEL (optional, default openai/gpt-oss-120b)
  */
+
+import { readFileSync } from 'node:fs';
 
 const VERSION = '6.0';
 
@@ -2726,6 +2742,432 @@ async function applyListicleBlock(
   };
 }
 
+/* ---------- Deep-read ---------- */
+
+/*
+ * Snippets are thin evidence: a plot summary lives
+ * on the result page itself. Deep-read fetches up
+ * to four pages from the listicle-cleaned pool —
+ * plot-rich reference domains first, then the rest
+ * in pool order — extracts the readable text and
+ * keeps the window densest in clue keywords and
+ * plot-concept terms as the entry's deepText. The
+ * AI filter then judges that text instead of the
+ * bare snippet, and the scoring path re-scores the
+ * entry with the deep text in the same overview
+ * channel plotMatch already uses for snippets, so
+ * snippet and page evidence add up on one scale.
+ * Any fetch failure simply leaves the snippet as
+ * the entry's evidence.
+ */
+
+const DEEP_READ_MAX_PAGES = 4;
+const DEEP_READ_WINDOW = 1400;
+
+const DEEP_READ_DOMAINS = [
+  'mydramalist.com',
+  'asianwiki.com',
+  'wikipedia.org',
+  'imdb.com',
+  'viki.com',
+  'wiki.d-addicts.com',
+  'drama.fandom.com',
+  'themoviedb.org'
+];
+
+function isDeepReadDomain(domain) {
+  return DEEP_READ_DOMAINS.some(preferred =>
+    domain === preferred ||
+    domain.endsWith(`.${preferred}`)
+  );
+}
+
+/*
+ * Terms the deep-read window hunt and the evidence
+ * pickers care about: every term of every detected
+ * plot concept, plus the clue's own salient words.
+ */
+
+function clueTerms(clues) {
+  const terms = new Set();
+
+  for (const concept of detectPlotConcepts(clues)) {
+    for (const term of concept.terms) {
+      terms.add(term.toLowerCase());
+    }
+  }
+
+  const words =
+    String(clues || '')
+      .toLowerCase()
+      .match(/[a-z][a-z'-]{2,}/g) || [];
+
+  for (const word of words) {
+    if (!CATALOGUE_STOPWORDS.has(word)) {
+      terms.add(word);
+    }
+  }
+
+  return [...terms];
+}
+
+function countTermHits(text, terms) {
+  let hits = 0;
+
+  for (const term of terms) {
+    let index = 0;
+
+    while (
+      (index = text.indexOf(term, index)) !== -1
+    ) {
+      hits++;
+      index += term.length;
+    }
+  }
+
+  return hits;
+}
+
+function extractReadableText(html) {
+  return String(html || '')
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<!--[\s\S]*?-->/g, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&amp;/gi, '&')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 80000);
+}
+
+/*
+ * The ~1400-character window of the page with the
+ * densest term hits — usually the plot synopsis.
+ */
+
+function bestPlotWindow(text, terms) {
+  if (text.length <= DEEP_READ_WINDOW) {
+    return text;
+  }
+
+  const lower = text.toLowerCase();
+  let bestStart = 0;
+  let bestHits = -1;
+
+  for (
+    let start = 0;
+    start < text.length;
+    start += 200
+  ) {
+    const hits = countTermHits(
+      lower.slice(start, start + DEEP_READ_WINDOW),
+      terms
+    );
+
+    if (hits > bestHits) {
+      bestHits = hits;
+      bestStart = start;
+    }
+
+    if (start + DEEP_READ_WINDOW >= text.length) {
+      break;
+    }
+  }
+
+  return text.slice(
+    bestStart,
+    bestStart + DEEP_READ_WINDOW
+  );
+}
+
+/*
+ * The single best evidence sentence: the sentence
+ * carrying the most plot-concept term hits. Falls
+ * back to a short excerpt around the first term
+ * hit when the text has no usable sentence shape.
+ */
+
+function pickEvidence(text, concepts) {
+  const sentences =
+    String(text || '').match(/[^.!?]+[.!?]+/g) || [];
+
+  let best = '';
+  let bestHits = 0;
+
+  for (const raw of sentences) {
+    const sentence = raw.trim();
+
+    if (
+      sentence.length < 25 ||
+      sentence.length > 400
+    ) {
+      continue;
+    }
+
+    const lower = sentence.toLowerCase();
+
+    let hits = 0;
+
+    for (const concept of concepts) {
+      hits += concept.terms.filter(term =>
+        lower.includes(term)
+      ).length;
+    }
+
+    if (hits > bestHits) {
+      bestHits = hits;
+      best = sentence;
+    }
+  }
+
+  if (best) {
+    return best;
+  }
+
+  const lower =
+    String(text || '').toLowerCase();
+
+  for (const concept of concepts) {
+    for (const term of concept.terms) {
+      const index = lower.indexOf(term);
+
+      if (index !== -1) {
+        const start = Math.max(
+          0,
+          index - 120
+        );
+
+        return String(text)
+          .slice(start, start + 300)
+          .trim();
+      }
+    }
+  }
+
+  return '';
+}
+
+async function fetchPageHtml(link) {
+  const controller = new AbortController();
+  const timer = setTimeout(
+    () => controller.abort(),
+    8000
+  );
+
+  try {
+    const response = await fetch(link, {
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; ' +
+          'Win64; x64) AppleWebKit/537.36 ' +
+          '(KHTML, like Gecko) ' +
+          'Chrome/124.0 Safari/537.36',
+        Accept: 'text/html'
+      },
+      signal: controller.signal
+    });
+
+    if (!response.ok) {
+      return null;
+    }
+
+    return await response.text();
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function deepReadPool(clues, entries) {
+  const concepts = detectPlotConcepts(clues);
+  const terms = clueTerms(clues);
+
+  const preferred = entries.filter(entry =>
+    isDeepReadDomain(entry.domain)
+  );
+
+  const rest = entries.filter(entry =>
+    !preferred.includes(entry)
+  );
+
+  const targets = [
+    ...preferred,
+    ...rest
+  ].slice(0, DEEP_READ_MAX_PAGES);
+
+  if (!targets.length) {
+    return {
+      count: 0,
+      attempted: 0,
+      status: 'skipped'
+    };
+  }
+
+  let count = 0;
+
+  await Promise.all(
+    targets.map(async entry => {
+      const html = await fetchPageHtml(entry.link);
+
+      if (!html) return;
+
+      const text = extractReadableText(html);
+
+      if (!text) return;
+
+      const deepText = bestPlotWindow(text, terms);
+
+      entry.deepText = deepText;
+      entry.evidenceSentence = pickEvidence(
+        deepText,
+        concepts
+      );
+
+      /*
+       * Re-score with the deep text in plotMatch's
+       * overview channel, added to the snippet
+       * score, and merge the evidence terms.
+       */
+
+      const deepPlot = plotMatch(
+        {
+          title: entry.title,
+          overview: deepText,
+          genres: []
+        },
+        concepts,
+        clues
+      );
+
+      entry.score += deepPlot.score;
+      entry.evidence = [
+        ...new Set([
+          ...entry.evidence,
+          ...deepPlot.evidence
+        ])
+      ].slice(0, 5);
+
+      count++;
+    })
+  );
+
+  return {
+    count,
+    attempted: targets.length,
+
+    status:
+      count === 0
+        ? 'error'
+        : count === targets.length
+          ? 'ok'
+          : 'partial'
+  };
+}
+
+/* ---------- Plot verification ---------- */
+
+/*
+ * A Google-first winner is only called verified
+ * when its own plot evidence backs the clues: at
+ * least one detected concept must match strongly
+ * in the deep-read text — a multi-word term hit
+ * ("special forces", "male secretary") or two or
+ * more term hits for one concept (or across
+ * concepts). When the winner's page could not be
+ * deep-read, one extra SerpAPI search for its plot
+ * synopsis is allowed and its snippets are checked
+ * the same way; that is the only case where a text
+ * search may spend a fourth engine=google call.
+ * No evidence, no claim: the match is otherwise
+ * left exactly as unverified as it was.
+ */
+
+function strongConceptMatch(text, concepts) {
+  const lower =
+    String(text || '').toLowerCase();
+
+  let totalHits = 0;
+
+  for (const concept of concepts) {
+    const hits = concept.terms.filter(term =>
+      lower.includes(term)
+    );
+
+    if (
+      hits.some(term => term.includes(' ')) ||
+      hits.length >= 2
+    ) {
+      return true;
+    }
+
+    totalHits += hits.length;
+  }
+
+  return totalHits >= 2;
+}
+
+async function verifyGoogleFirstWinner(
+  clues,
+  winner,
+  entries,
+  serpKey
+) {
+  const concepts = detectPlotConcepts(clues);
+
+  if (!winner || !concepts.length) {
+    return { status: 'skipped' };
+  }
+
+  const entry = entries.find(candidate =>
+    sameTitle(candidate.title, winner.title)
+  );
+
+  let text = entry?.deepText || '';
+  let sentence = entry?.evidenceSentence || '';
+
+  if (!text) {
+    if (!serpKey) {
+      return { status: 'skipped' };
+    }
+
+    const rows = await serpApiWebSearch(
+      `"${winner.title}" plot synopsis`,
+      serpKey
+    );
+
+    if (!rows) {
+      return { status: 'skipped' };
+    }
+
+    text = rows
+      .map(row => String(row.snippet || ''))
+      .join(' ');
+
+    sentence = pickEvidence(text, concepts);
+  }
+
+  if (!strongConceptMatch(text, concepts)) {
+    return { status: 'unverified' };
+  }
+
+  winner.verifiedByPlot = true;
+
+  if (sentence) {
+    winner.reason =
+      `${String(winner.reason || '').trim()} ` +
+      `Evidence: ${sentence}`;
+    winner.reason = winner.reason.trim();
+  }
+
+  return { status: 'verified' };
+}
+
 /*
  * Scoring path: no AI could filter the Google-first
  * pool, so rank it with the plot-concept matcher and
@@ -2848,8 +3290,10 @@ async function webPlotFallback(
  * The AI filter judges the Google-first pool: it
  * receives the clues and a numbered list of the
  * cleaned results (title, year, type hint, source
- * domain, snippet) and returns candidates in the
- * standard sanitize() schema, tagged google_ai.
+ * domain, and the deep-read page text when the
+ * entry was deep-read, else its snippet) and
+ * returns candidates in the standard sanitize()
+ * schema, tagged google_ai.
  * Gemini filters first; the second AI is the
  * backup filter. Both are instructed to select
  * only real productions and to ground every reason
@@ -2873,7 +3317,11 @@ function googleFilterPrompt(clues, entries, rec) {
       return (
         `${index + 1}. ${entry.title}` +
         (meta ? ` (${meta})` : '') +
-        `\n   ${entry.snippet || 'No summary available.'}`
+        `\n   ${
+          entry.deepText ||
+          entry.snippet ||
+          'No summary available.'
+        }`
       );
     })
     .join('\n');
@@ -3385,6 +3833,101 @@ function rankResults(results) {
   });
 }
 
+/* ---------- Answer memory ---------- */
+
+/*
+ * Curated memory of previously verified answers,
+ * stored in answer-memory.json next to this file.
+ * The file is read once at startup and is NEVER
+ * written by this function: the memory grows only
+ * when a human edits the JSON and commits it.
+ *
+ * Each entry's signature lists plot-concept ids
+ * that must ALL be detected in the user's clues,
+ * plus keywords of which at least one must appear
+ * in the clue text. A hit is only served when the
+ * AMODB catalogue still validates the title, so a
+ * stale or wrong entry degrades to the normal
+ * pipeline instead of a wrong answer.
+ */
+
+let ANSWER_MEMORY = [];
+
+try {
+  const parsed = JSON.parse(
+    readFileSync(
+      new URL(
+        './answer-memory.json',
+        import.meta.url
+      ),
+      'utf8'
+    )
+  );
+
+  if (Array.isArray(parsed)) {
+    ANSWER_MEMORY = parsed;
+  }
+} catch {
+  ANSWER_MEMORY = [];
+}
+
+function escapeRegExp(value) {
+  return String(value).replace(
+    /[.*+?^${}()|[\]\\]/g,
+    '\\$&'
+  );
+}
+
+function memoryMatch(clues) {
+  const text = String(clues || '');
+
+  if (!text.trim() || !ANSWER_MEMORY.length) {
+    return null;
+  }
+
+  const conceptIds = new Set(
+    detectPlotConcepts(text).map(
+      concept => concept.id
+    )
+  );
+
+  for (const entry of ANSWER_MEMORY) {
+    const signature = entry?.signature;
+
+    if (
+      !entry?.title ||
+      !Array.isArray(signature?.concepts) ||
+      !signature.concepts.length
+    ) {
+      continue;
+    }
+
+    const conceptsCovered =
+      signature.concepts.every(id =>
+        conceptIds.has(id)
+      );
+
+    if (!conceptsCovered) {
+      continue;
+    }
+
+    const keywordHit = (
+      signature.keywords || []
+    ).some(keyword =>
+      new RegExp(
+        `\\b${escapeRegExp(keyword)}\\b`,
+        'i'
+      ).test(text)
+    );
+
+    if (keywordHit) {
+      return entry;
+    }
+  }
+
+  return null;
+}
+
 /* ---------- API handler ---------- */
 
 export default async function handler(req, res) {
@@ -3509,12 +4052,69 @@ export default async function handler(req, res) {
       `SceneFinder V${VERSION} started`
     );
 
+    /*
+     * Answer memory: a text search whose clues
+     * cover a saved signature is answered from
+     * memory when the catalogue still validates
+     * the title — before any discovery, search or
+     * AI call is spent. A failed validation falls
+     * through to the normal pipeline untouched.
+     */
+
+    let memoryHit = false;
+    let memoryResult = null;
+
+    if (textOnly && clues.trim() && amodbKey) {
+      const memory = memoryMatch(clues);
+
+      if (memory) {
+        const validated =
+          await validateCandidate(
+            {
+              title: memory.title,
+              year: memory.year ?? null,
+              type: memory.type || null,
+              reason: '',
+              source: 'memory'
+            },
+            amodbKey,
+            null,
+            clues
+          );
+
+        if (validated) {
+          memoryHit = true;
+
+          memoryResult = {
+            ...validated,
+            source: 'memory',
+            reason:
+              `Previously verified answer. ${
+                memory.note || ''
+              }`.trim(),
+            lensEvidence: lensEvidence(
+              validated.title,
+              null
+            )
+          };
+        }
+      }
+    }
+
     /* First-pass discovery */
 
     let lens = null;
     let first;
 
-    if (textOnly) {
+    if (memoryResult) {
+      first = {
+        ok: true,
+        status: 200,
+        data: sanitize({}),
+        model: null,
+        fallbackUsed: false
+      };
+    } else if (textOnly) {
       /*
        * No screenshot: skip Google Lens and identify
        * candidates from the written clues alone.
@@ -3638,6 +4238,10 @@ export default async function handler(req, res) {
         rawCandidates
       );
 
+    if (memoryResult) {
+      results = [memoryResult];
+    }
+
     /* Preserve V5.9 candidate recovery */
 
     let recoveryUsed = false;
@@ -3729,6 +4333,9 @@ export default async function handler(req, res) {
     let webPlotFallbackUsed = false;
     let googleFilterUsed = false;
     let listiclesBlocked = 0;
+    let deepReadCount = 0;
+    let deepReadStatus = 'skipped';
+    let verifyStatus = 'skipped';
 
     if (!results.length && clues.trim()) {
       googleFirst = true;
@@ -3763,6 +4370,22 @@ export default async function handler(req, res) {
         );
 
         listiclesBlocked = pool.blocked;
+
+        /*
+         * Deep-read: fetch the surviving pages so
+         * the filter and the scoring path judge
+         * real plot text, not just snippets.
+         */
+
+        if (pool.entries.length) {
+          const deep = await deepReadPool(
+            clues,
+            pool.entries
+          );
+
+          deepReadCount = deep.count;
+          deepReadStatus = deep.status;
+        }
 
         if (pool.entries.length) {
           let filtered = null;
@@ -3833,6 +4456,27 @@ export default async function handler(req, res) {
               webPlotFallbackUsed = true;
               results = scored;
             }
+          }
+
+          /*
+           * Plot verification: check the winning
+           * title against its deep-read plot text
+           * (or one synopsis search when the page
+           * could not be read) before presenting
+           * it. Only a strong concept match earns
+           * verifiedByPlot and the evidence line.
+           */
+
+          if (results.length) {
+            const verify =
+              await verifyGoogleFirstWinner(
+                clues,
+                results[0],
+                pool.entries,
+                lensKey
+              );
+
+            verifyStatus = verify.status;
           }
         } else if (google.status === 'error') {
           webPlotStatus = 'error';
@@ -4025,11 +4669,13 @@ export default async function handler(req, res) {
       )
     );
 
-    const confidence = supported
+    const confidence = memoryHit
       ? 'High'
-      : strongMatch
-        ? 'Medium'
-        : 'Low';
+      : supported
+        ? 'High'
+        : strongMatch
+          ? 'Medium'
+          : 'Low';
 
     const verificationLevel = supported
       ? 'verified'
@@ -4057,6 +4703,9 @@ export default async function handler(req, res) {
           supported &&
           item === selected,
 
+        verifiedByPlot:
+          Boolean(item.verifiedByPlot),
+
         confidence:
           item === selected
             ? confidence
@@ -4079,7 +4728,13 @@ export default async function handler(req, res) {
 
     let answer;
 
-    if (supported) {
+    if (memoryHit && selected) {
+      answer =
+        `Previously verified answer: ${selected.title}. ` +
+        'This identification was verified before ' +
+        'and saved in the answer memory; it matched ' +
+        'your description again.';
+    } else if (supported) {
       answer =
         `Verified scene: ${selected.title}. Independent evidence supports this identification.`;
     } else if (strongMatch) {
@@ -4167,7 +4822,15 @@ export default async function handler(req, res) {
 
       webSearchStatus,
 
-      listiclesBlocked
+      listiclesBlocked,
+
+      deepReadCount,
+
+      deepReadStatus,
+
+      verifyStatus,
+
+      memoryHit
     };
 
     console.log(
