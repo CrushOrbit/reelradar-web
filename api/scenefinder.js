@@ -19,6 +19,9 @@
  *   if no AI can filter, the result snippets are
  *   scored directly as plot evidence. Shares the
  *   Lens SerpAPI quota, hard-capped per request.
+ *   Listicle/roundup titles in the web pool are
+ *   blocked unless the AMODB catalogue validates
+ *   them as real productions with that exact title.
  * - Optional second AI via an OpenAI-compatible API
  *   identifying from the clues alone
  * - Plot-aware AMODB catalogue matcher over the
@@ -2608,6 +2611,121 @@ async function googleFirstSearch(
   };
 }
 
+/* ---------- Listicle blocker ---------- */
+
+/*
+ * Web results are full of articles that are not
+ * productions: listicles, roundups and ranked
+ * lists ("10 Women Who Fought Wars Disguised As
+ * Men", "Top 10 ...", "Every ... Ranked"). They
+ * can carry strong plot evidence in their
+ * snippets, so the scoring path could rank one as
+ * the answer. They must never surface as answers.
+ *
+ * A flagged title is dropped from the pool UNLESS
+ * the AMODB catalogue validates it as a real
+ * production with that exact title — genuine
+ * titles that merely look listicle-shaped
+ * ("10 Things I Hate About You") survive through
+ * the override in applyListicleBlock below.
+ */
+
+const LISTICLE_PATTERNS = [
+  /*
+   * Number-led listicles: "10 Women Who ...",
+   * "25 Best K-Dramas ...", "12 Greatest Movies ..."
+   */
+  /^\s*\d+\s+(women|men|movies|movie|shows|show|times|things|ways|reasons|actors|actresses|characters|scenes|films|series|dramas|k-?dramas|c-?dramas|j-?dramas|best|greatest|worst|funniest|saddest)\b/i,
+
+  /* "Top 10 ..." */
+  /\btop\s*\d+\b/i,
+
+  /* "... Ranked", "Ranking the ..." */
+  /\brank(?:ed|ing)\b/i,
+
+  /* "List of ..." */
+  /\blist of\b/i,
+
+  /*
+   * Roundup phrasing: "Best Movies of All Time",
+   * "Greatest TV Shows to Watch", "Worst Films Ever"
+   */
+  /\b(?:best|greatest|worst)\b.{0,40}\b(?:movies|shows|films|dramas|series|k-?dramas|c-?dramas|j-?dramas)\b.{0,30}\b(?:of all time|ever|to watch)\b/i
+];
+
+function isListicleTitle(title) {
+  const clean = String(title || '')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (!clean) {
+    return false;
+  }
+
+  return LISTICLE_PATTERNS.some(pattern =>
+    pattern.test(clean)
+  );
+}
+
+/*
+ * Partition the Google-first pool: listicle-shaped
+ * entries are validated against the AMODB
+ * catalogue; only an exact catalogue title match
+ * (validateCandidate non-null) keeps one in the
+ * pool. Everything else flagged is dropped and
+ * counted. Runs once, where the pool is consumed,
+ * so both the AI filter and the scoring path see
+ * the same cleaned pool.
+ */
+
+async function applyListicleBlock(
+  entries,
+  amodbKey,
+  lens,
+  clues
+) {
+  const flagged = entries.filter(entry =>
+    isListicleTitle(entry.title)
+  );
+
+  if (!flagged.length) {
+    return { entries, blocked: 0 };
+  }
+
+  const survivors = new Set();
+
+  for (const entry of flagged) {
+    const validated = amodbKey
+      ? await validateCandidate(
+          {
+            title: entry.title,
+            year: entry.year,
+            type: entry.type,
+            reason: '',
+            source: 'web_pool'
+          },
+          amodbKey,
+          lens,
+          clues
+        )
+      : null;
+
+    if (validated) {
+      survivors.add(entry);
+    }
+  }
+
+  const kept = entries.filter(entry =>
+    !isListicleTitle(entry.title) ||
+    survivors.has(entry)
+  );
+
+  return {
+    entries: kept,
+    blocked: entries.length - kept.length
+  };
+}
+
 /*
  * Scoring path: no AI could filter the Google-first
  * pool, so rank it with the plot-concept matcher and
@@ -3610,6 +3728,7 @@ export default async function handler(req, res) {
     let webPlotStatus = 'skipped';
     let webPlotFallbackUsed = false;
     let googleFilterUsed = false;
+    let listiclesBlocked = 0;
 
     if (!results.length && clues.trim()) {
       googleFirst = true;
@@ -3628,7 +3747,24 @@ export default async function handler(req, res) {
 
         webSearchStatus = google.status;
 
-        if (google.entries.length) {
+        /*
+         * Listicle blocker: drop listicle/roundup
+         * titles from the pool before either
+         * consumer (AI filter, scoring) sees it,
+         * unless the catalogue validates the title
+         * as a real production.
+         */
+
+        const pool = await applyListicleBlock(
+          google.entries,
+          amodbKey,
+          lens,
+          clues
+        );
+
+        listiclesBlocked = pool.blocked;
+
+        if (pool.entries.length) {
           let filtered = null;
           let filterProvider = null;
 
@@ -3636,7 +3772,7 @@ export default async function handler(req, res) {
             const geminiFilter =
               await filterGoogleResults(
                 clues,
-                google.entries,
+                pool.entries,
                 rec,
                 geminiKey
               );
@@ -3654,7 +3790,7 @@ export default async function handler(req, res) {
             const altFilter =
               await filterGoogleResultsAltAI(
                 clues,
-                google.entries,
+                pool.entries,
                 rec,
                 altConfig
               );
@@ -3686,7 +3822,7 @@ export default async function handler(req, res) {
           if (!results.length) {
             const scored = await webPlotFallback(
               clues,
-              google.entries,
+              pool.entries,
               amodbKey,
               lens
             );
@@ -4029,7 +4165,9 @@ export default async function handler(req, res) {
 
       filterAi,
 
-      webSearchStatus
+      webSearchStatus,
+
+      listiclesBlocked
     };
 
     console.log(
