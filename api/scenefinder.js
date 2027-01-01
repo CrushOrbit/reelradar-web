@@ -26,7 +26,7 @@
  * SCENEFINDER_FALLBACK_MODELS (optional)
  * ALT_AI_API_KEY (optional, enables second-AI tier)
  * ALT_AI_BASE_URL (optional, default Groq)
- * ALT_AI_MODEL (optional, default llama-3.3-70b-versatile)
+ * ALT_AI_MODEL (optional, default openai/gpt-oss-120b)
  */
 
 const VERSION = '6.0';
@@ -746,7 +746,7 @@ User description: ${clues || 'none'}
  *
  *   ALT_AI_API_KEY   (required to enable the tier)
  *   ALT_AI_BASE_URL  (default https://api.groq.com/openai/v1)
- *   ALT_AI_MODEL     (default llama-3.3-70b-versatile)
+ *   ALT_AI_MODEL     (default openai/gpt-oss-120b)
  *
  * Text-only: the provider receives the written clues
  * plus any first-pass screenshot description, never
@@ -767,7 +767,7 @@ function altAiConfig() {
 
     model:
       process.env.ALT_AI_MODEL ||
-      'llama-3.3-70b-versatile'
+      'openai/gpt-oss-120b'
   };
 }
 
@@ -840,7 +840,7 @@ ${rec?.dialogue || 'none'}
         body: JSON.stringify({
           model: config.model,
           temperature: 0.1,
-          max_tokens: 1200,
+          max_tokens: 3000,
           response_format: {
             type: 'json_object'
           },
