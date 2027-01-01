@@ -16,6 +16,9 @@
  * - Optional second AI via an OpenAI-compatible API
  * - Plot-aware AMODB catalogue matcher over the
  *   written clues (title + overview + genres)
+ * - Web plot search via SerpAPI as the final tier
+ *   (organic result snippets scored as plot evidence;
+ *   shares the Lens SerpAPI quota, hard-capped)
  *
  * Environment variables:
  * GEMINI_API_KEY
@@ -2109,6 +2112,535 @@ async function catalogueFallback(clues, key, lens) {
     });
 }
 
+/* ---------- Web plot search (final fallback) ---------- */
+
+/*
+ * Last resort: when Gemini discovery, the second-AI
+ * tier and the AMODB catalogue matcher all come up
+ * empty, the written clues are searched on the open
+ * web through SerpAPI — the same key Google Lens
+ * uses, so the quota is shared and searches are
+ * hard-capped per request. Organic result snippets
+ * act as plot evidence: candidate titles are cleaned
+ * out of result titles, scored with the same
+ * plot-concept matcher as the catalogue tier, then
+ * validated against AMODB for poster and metadata.
+ * A title AMODB cannot match is still returned with
+ * its web title and snippet, but no poster. Results
+ * are unverified suggestions only.
+ */
+
+const WEB_PLOT_MAX_SEARCHES = 3;
+const WEB_PLOT_MAX_CANDIDATES = 5;
+
+const WEB_TITLE_SUFFIXES = new Set([
+  'wikipedia',
+  'imdb',
+  'mydramalist',
+  'asianwiki',
+  'the movie database',
+  'tmdb',
+  'rotten tomatoes',
+  'netflix',
+  'prime video',
+  'amazon prime video',
+  'viki',
+  'rakuten viki',
+  'iqiyi',
+  'dramabeans',
+  'soompi',
+  'letterboxd',
+  'justwatch',
+  'tv guide',
+  'thetvdb',
+  'the tvdb',
+  'trakt',
+  'hulu',
+  'apple tv',
+  'youtube',
+  'google play',
+  'fandom',
+  'wiki'
+]);
+
+/*
+ * Result titles on social and search pages are
+ * captions or questions, not production titles, so
+ * those domains never yield candidates.
+ */
+
+const WEB_DOMAIN_BLOCKLIST = new Set([
+  'youtube.com',
+  'facebook.com',
+  'instagram.com',
+  'tiktok.com',
+  'x.com',
+  'twitter.com',
+  'reddit.com',
+  'pinterest.com',
+  'google.com',
+  'bing.com',
+  'duckduckgo.com'
+]);
+
+function webPlotQueries(clues) {
+  const clean = String(clues || '')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  const queries = [];
+
+  const push = value => {
+    const query = String(value || '')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+    if (
+      query.length >= 3 &&
+      !queries.includes(query)
+    ) {
+      queries.push(query);
+    }
+  };
+
+  if (clean) {
+    push(clean.slice(0, 120));
+  }
+
+  /* Medium hints suggested by the clues themselves. */
+
+  const hints = [];
+
+  if (/\bk[-\s]?drama\b|\bkorean\b/i.test(clean)) {
+    hints.push('kdrama');
+  }
+
+  if (/\bchinese\b|\bc[-\s]?drama\b/i.test(clean)) {
+    hints.push('cdrama');
+  }
+
+  if (
+    /\bseries\b|\btv show\b|\bseason\b|\bepisode\b/i
+      .test(clean)
+  ) {
+    hints.push('series');
+  }
+
+  if (/\bmovie\b|\bfilm\b/i.test(clean)) {
+    hints.push('movie');
+  }
+
+  /*
+   * Concept variant: the primary plot term of each
+   * detected concept plus any medium hints — the
+   * shape of query that surfaces plot summaries and
+   * "what drama is this" answers.
+   */
+
+  const conceptTerms =
+    detectPlotConcepts(clean)
+      .map(concept => concept.terms[0])
+      .filter(Boolean);
+
+  if (conceptTerms.length) {
+    push([...conceptTerms, ...hints].join(' '));
+  }
+
+  const keywords = [
+    ...new Set(
+      (clean.toLowerCase()
+        .match(/[a-z0-9']+/g) || [])
+        .filter(word =>
+          word.length >= 3 &&
+          !CATALOGUE_STOPWORDS.has(word)
+        )
+    )
+  ];
+
+  if (keywords.length >= 2) {
+    push(
+      [...keywords.slice(0, 6), ...hints].join(' ')
+    );
+  }
+
+  return queries.slice(0, WEB_PLOT_MAX_SEARCHES);
+}
+
+async function serpApiWebSearch(query, key) {
+  const url = new URL(
+    'https://serpapi.com/search.json'
+  );
+
+  for (const [name, value] of Object.entries({
+    engine: 'google',
+    q: query,
+    hl: 'en',
+    num: '10',
+    api_key: key
+  })) {
+    url.searchParams.set(name, value);
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(
+    () => controller.abort(),
+    10000
+  );
+
+  try {
+    const response = await fetch(url, {
+      signal: controller.signal
+    });
+
+    const data =
+      await response.json().catch(() => ({}));
+
+    if (!response.ok || data.error) {
+      if (isQuotaError(response.status, data.error)) {
+        lensCooldown = Date.now() + 3600000;
+      }
+
+      console.warn(
+        'Web plot search failed',
+        response.status
+      );
+
+      return null;
+    }
+
+    return Array.isArray(data.organic_results)
+      ? data.organic_results
+      : [];
+  } catch (error) {
+    console.warn(
+      'Web plot search unavailable',
+      error.message
+    );
+
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/*
+ * Clean a production title out of a web result
+ * title: drop a trailing (year), then repeatedly
+ * drop trailing site-name segments (" - Wikipedia",
+ * " | MyDramaList", ...). Returns null when nothing
+ * title-like remains.
+ */
+
+function cleanWebTitle(rawTitle, domain) {
+  let title = String(rawTitle || '')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  let year = null;
+
+  const yearMatch = title.match(
+    /[\(\[]\s*((?:19|20)\d{2})\s*[\)\]]/
+  );
+
+  if (yearMatch) {
+    year = validYear(yearMatch[1]);
+
+    title = (
+      title.slice(0, yearMatch.index) +
+      title.slice(
+        yearMatch.index + yearMatch[0].length
+      )
+    )
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  const siteName = domain
+    ? domain.replace(/^www\./, '').split('.')[0]
+    : '';
+
+  const parts = title.split(/\s+[-|–—·]\s+/);
+
+  while (parts.length > 1) {
+    const last = parts[parts.length - 1]
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9&+ ]/g, '')
+      .replace(/\s+/g, ' ');
+
+    if (
+      WEB_TITLE_SUFFIXES.has(last) ||
+      (siteName && last === siteName)
+    ) {
+      parts.pop();
+    } else {
+      break;
+    }
+  }
+
+  title = parts
+    .join(' - ')
+    .replace(/^["“']+|["”']+$/g, '')
+    .trim();
+
+  if (
+    title.length < 3 ||
+    title.length > 120
+  ) {
+    return null;
+  }
+
+  if (
+    /^(home|login|sign in|sign up|search|watch online|movies|tv shows|page not found)$/i
+      .test(title)
+  ) {
+    return null;
+  }
+
+  return {
+    title: formatTitle(title),
+    year
+  };
+}
+
+function inferWebType(domain, text) {
+  if (
+    [
+      'mydramalist.com',
+      'asianwiki.com',
+      'viki.com'
+    ].includes(domain)
+  ) {
+    return 'tv';
+  }
+
+  if (
+    /\b(?:tv series|television series|k-drama|kdrama|web series)\b/i
+      .test(text)
+  ) {
+    return 'tv';
+  }
+
+  if (
+    /\b(?:feature film|theatrical film)\b/i
+      .test(text)
+  ) {
+    return 'movie';
+  }
+
+  return null;
+}
+
+async function webPlotFallback(
+  clues,
+  key,
+  amodbKey,
+  lens
+) {
+  const concepts = detectPlotConcepts(clues);
+  const queries = webPlotQueries(clues);
+
+  const pool = new Map();
+  let anySuccess = false;
+
+  for (const query of queries) {
+    const rows = await serpApiWebSearch(
+      query,
+      key
+    );
+
+    if (rows === null) {
+      continue;
+    }
+
+    anySuccess = true;
+
+    rows.forEach((row, index) => {
+      const link = safeUrl(row.link);
+
+      if (!link) return;
+
+      let domain = '';
+
+      try {
+        domain = new URL(link)
+          .hostname
+          .replace(/^www\./, '');
+      } catch {
+        return;
+      }
+
+      if (WEB_DOMAIN_BLOCKLIST.has(domain)) {
+        return;
+      }
+
+      const cleaned = cleanWebTitle(
+        row.title,
+        domain
+      );
+
+      if (!cleaned) return;
+
+      const snippet = String(row.snippet || '')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 350);
+
+      const plot = plotMatch(
+        {
+          title: cleaned.title,
+          overview: snippet,
+          genres: []
+        },
+        concepts,
+        clues
+      );
+
+      const score =
+        plot.score +
+        titleKeywordBonus(cleaned.title, clues);
+
+      const id = norm(cleaned.title);
+
+      const existing = pool.get(id);
+
+      if (!existing || score > existing.score) {
+        pool.set(id, {
+          title: cleaned.title,
+          year: cleaned.year,
+          type: inferWebType(
+            domain,
+            `${row.title || ''} ${snippet}`
+          ),
+          domain,
+          score,
+          evidence: plot.evidence,
+          position: index
+        });
+      }
+    });
+
+    const evidencedCount = [...pool.values()]
+      .filter(item => item.evidence.length > 0)
+      .length;
+
+    if (
+      evidencedCount >= WEB_PLOT_MAX_CANDIDATES
+    ) {
+      break;
+    }
+  }
+
+  if (!anySuccess) {
+    return { results: [], status: 'error' };
+  }
+
+  let candidates = [...pool.values()];
+
+  /*
+   * Same filtering philosophy as the catalogue
+   * tier: when at least one candidate carries real
+   * plot or title evidence, drop the rest; otherwise
+   * keep the best-scored web titles overall.
+   */
+
+  const evidenced = candidates.filter(item =>
+    item.evidence.length > 0 ||
+    titleKeywordBonus(item.title, clues) > 0
+  );
+
+  if (evidenced.length) {
+    candidates = evidenced;
+  }
+
+  candidates.sort((a, b) =>
+    b.score - a.score ||
+    a.position - b.position
+  );
+
+  candidates = candidates.slice(
+    0,
+    WEB_PLOT_MAX_CANDIDATES
+  );
+
+  const built = await Promise.all(
+    candidates.map(async candidate => {
+      const reason =
+        `${
+          candidate.evidence.length
+            ? `Plot matches: ${candidate.evidence.join(', ')}. `
+            : ''
+        }Web source: ${candidate.domain}. ` +
+        'Web plot suggestion only: the AI ' +
+        'identifier was unavailable, so this ' +
+        'title has not been scene-checked.';
+
+      const base = {
+        title: candidate.title,
+        year: candidate.year,
+        type: candidate.type,
+        reason,
+        source: 'web_plot'
+      };
+
+      const validated = amodbKey
+        ? await validateCandidate(
+            { ...base },
+            amodbKey,
+            lens,
+            clues
+          )
+        : null;
+
+      if (validated) {
+        return {
+          ...validated,
+          lensEvidence: lensEvidence(
+            validated.title,
+            lens
+          )
+        };
+      }
+
+      return {
+        ...base,
+        match: null,
+        typeEvidence: typeEvidence(
+          candidate.title,
+          lens
+        ),
+        lensEvidence: lensEvidence(
+          candidate.title,
+          lens
+        )
+      };
+    })
+  );
+
+  /* Dedupe by type+title+year after AMODB validation. */
+
+  const seen = new Set();
+  const results = [];
+
+  for (const item of built) {
+    const id =
+      `${item.type || ''}:${norm(item.title)}:${item.year || ''}`;
+
+    if (seen.has(id)) continue;
+
+    seen.add(id);
+    results.push(item);
+  }
+
+  return {
+    results: results.slice(
+      0,
+      WEB_PLOT_MAX_CANDIDATES
+    ),
+    status: 'ok'
+  };
+}
+
 async function validateCandidate(
   candidate,
   key,
@@ -2866,6 +3398,43 @@ export default async function handler(req, res) {
         results.length > 0;
     }
 
+    /*
+     * Web plot search: the final tier. Gemini, the
+     * second AI and the catalogue matcher all came
+     * up empty, so the clues are searched on the
+     * open web via SerpAPI and the result snippets
+     * are scored as plot evidence. Unverified
+     * suggestions only, exactly like the catalogue
+     * tier, and never scene-verified below.
+     */
+
+    let webPlotStatus = 'skipped';
+    let webPlotFallbackUsed = false;
+
+    if (
+      !results.length &&
+      !rawCandidates.length &&
+      clues.trim()
+    ) {
+      if (!lensKey) {
+        webPlotStatus = 'not_configured';
+      } else {
+        const webPlot = await webPlotFallback(
+          clues,
+          lensKey,
+          amodbKey,
+          lens
+        );
+
+        webPlotStatus = webPlot.status;
+
+        results = webPlot.results;
+
+        webPlotFallbackUsed =
+          results.length > 0;
+      }
+    }
+
     /* V6.0: Verify all validated scene candidates */
 
     let verification = null;
@@ -2874,7 +3443,8 @@ export default async function handler(req, res) {
       geminiKey &&
       results.length > 0 &&
       rec.visualEvidence &&
-      !catalogueFallbackUsed
+      !catalogueFallbackUsed &&
+      !webPlotFallbackUsed
     ) {
       verification = await verifyScene(
         rec,
@@ -2938,6 +3508,7 @@ export default async function handler(req, res) {
     const lensVerified = Boolean(
       selected &&
       !catalogueFallbackUsed &&
+      !webPlotFallbackUsed &&
       rec.imageType !== 'poster' &&
       sceneProof.exactTitleMatches >= 2 &&
       sceneProof.independentDomains >= 2
@@ -2959,6 +3530,7 @@ export default async function handler(req, res) {
       selected &&
       !supported &&
       !catalogueFallbackUsed &&
+      !webPlotFallbackUsed &&
       (
         (
           groundedCandidate === selected &&
@@ -3103,7 +3675,9 @@ export default async function handler(req, res) {
 
       altAiStatus,
 
-      catalogueFallbackUsed
+      catalogueFallbackUsed,
+
+      webPlotStatus
     };
 
     console.log(
@@ -3141,12 +3715,14 @@ export default async function handler(req, res) {
       socialContext:
         rec.socialContext,
 
-      discoveryStatus: catalogueFallbackUsed
-        ? 'catalogue_fallback'
-        : first.ok ||
-            (altAiStatus === 'ok' && results.length)
-          ? 'ok'
-          : 'gemini_unavailable',
+      discoveryStatus: webPlotFallbackUsed
+        ? 'web_plot_fallback'
+        : catalogueFallbackUsed
+          ? 'catalogue_fallback'
+          : first.ok ||
+              (altAiStatus === 'ok' && results.length)
+            ? 'ok'
+            : 'gemini_unavailable',
 
       verificationEvidence: supported
         ? (
