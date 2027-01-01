@@ -2742,6 +2742,60 @@ async function applyListicleBlock(
   };
 }
 
+/* ---------- Story-site blocker ---------- */
+
+/*
+ * User-generated story and fanfic platforms host
+ * amateur fiction, not productions: a Wattpad
+ * story whose chapters repeat the clue's plot
+ * words can out-score every real drama in the
+ * pool and surface as the answer. Entries from
+ * these domains are dropped from the Google-first
+ * pool outright — no catalogue override, because
+ * a story site is never a production. Short-drama
+ * platforms (ReelShort, DramaBox and similar) are
+ * deliberately NOT listed: they host real
+ * productions.
+ */
+
+const STORY_SITE_DOMAINS = [
+  'wattpad.com',
+  'webnovel.com',
+  'goodnovel.com',
+  'dreame.com',
+  'inkitt.com',
+  'quotev.com',
+  'asianfanfics.com',
+  'ficbook.net'
+];
+
+function isStorySiteDomain(domain) {
+  const host = String(domain || '');
+
+  return STORY_SITE_DOMAINS.some(blocked =>
+    host === blocked ||
+    host.endsWith(`.${blocked}`)
+  );
+}
+
+/*
+ * Runs alongside the listicle blocker, where the
+ * pool is finalized, so blocked entries never
+ * reach deep-read, the AI filter prompt or the
+ * scoring path.
+ */
+
+function applyStorySiteBlock(entries) {
+  const kept = entries.filter(entry =>
+    !isStorySiteDomain(entry.domain)
+  );
+
+  return {
+    entries: kept,
+    blocked: entries.length - kept.length
+  };
+}
+
 /* ---------- Deep-read ---------- */
 
 /*
@@ -3074,18 +3128,31 @@ async function deepReadPool(clues, entries) {
 
 /*
  * A Google-first winner is only called verified
- * when its own plot evidence backs the clues: at
- * least one detected concept must match strongly
- * in the deep-read text — a multi-word term hit
- * ("special forces", "male secretary") or two or
- * more term hits for one concept (or across
- * concepts). When the winner's page could not be
- * deep-read, one extra SerpAPI search for its plot
- * synopsis is allowed and its snippets are checked
- * the same way; that is the only case where a text
- * search may spend a fourth engine=google call.
- * No evidence, no claim: the match is otherwise
- * left exactly as unverified as it was.
+ * when it is a real production AND its own plot
+ * evidence backs the clues. "Real production"
+ * means the AMODB catalogue validated it — the
+ * pipeline's own marker, winner.match, which
+ * validateCandidate sets and unvalidated web
+ * titles carry as null. An unvalidated web title
+ * is never plot-verified, however strongly its
+ * page text echoes the clues: a fan story that
+ * repeats the plot words is not the drama. Such
+ * winners are left exactly as they were and
+ * report 'unverified' (verification was reached
+ * and withheld, not skipped).
+ *
+ * For validated winners, at least one detected
+ * concept must match strongly in the deep-read
+ * text — a multi-word term hit ("special forces",
+ * "male secretary") or two or more term hits for
+ * one concept (or across concepts). When the
+ * winner's page could not be deep-read, one extra
+ * SerpAPI search for its plot synopsis is allowed
+ * and its snippets are checked the same way; that
+ * is the only case where a text search may spend
+ * a fourth engine=google call. No evidence, no
+ * claim: the match is otherwise left exactly as
+ * unverified as it was.
  */
 
 function strongConceptMatch(text, concepts) {
@@ -3122,6 +3189,20 @@ async function verifyGoogleFirstWinner(
 
   if (!winner || !concepts.length) {
     return { status: 'skipped' };
+  }
+
+  /*
+   * Gate: only catalogue-validated productions
+   * can be plot-verified. winner.match is the
+   * pipeline's existing marker — set by
+   * validateCandidate, null on raw web titles.
+   * The gate runs before any evidence lookup, so
+   * an unvalidated winner never triggers the
+   * extra synopsis search either.
+   */
+
+  if (!winner.match) {
+    return { status: 'unverified' };
   }
 
   const entry = entries.find(candidate =>
@@ -4333,6 +4414,7 @@ export default async function handler(req, res) {
     let webPlotFallbackUsed = false;
     let googleFilterUsed = false;
     let listiclesBlocked = 0;
+    let storySitesBlocked = 0;
     let deepReadCount = 0;
     let deepReadStatus = 'skipped';
     let verifyStatus = 'skipped';
@@ -4362,14 +4444,29 @@ export default async function handler(req, res) {
          * as a real production.
          */
 
-        const pool = await applyListicleBlock(
-          google.entries,
-          amodbKey,
-          lens,
-          clues
+        const listiclePool =
+          await applyListicleBlock(
+            google.entries,
+            amodbKey,
+            lens,
+            clues
+          );
+
+        listiclesBlocked = listiclePool.blocked;
+
+        /*
+         * Story-site blocker: user-generated story
+         * and fanfic platforms are dropped from
+         * the pool outright, at the same point, so
+         * they never reach deep-read, the AI
+         * filter or the scoring path.
+         */
+
+        const pool = applyStorySiteBlock(
+          listiclePool.entries
         );
 
-        listiclesBlocked = pool.blocked;
+        storySitesBlocked = pool.blocked;
 
         /*
          * Deep-read: fetch the surviving pages so
@@ -4823,6 +4920,8 @@ export default async function handler(req, res) {
       webSearchStatus,
 
       listiclesBlocked,
+
+      storySitesBlocked,
 
       deepReadCount,
 
