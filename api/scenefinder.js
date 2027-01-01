@@ -644,6 +644,90 @@ User clues: ${clues || 'none'}
       };
 }
 
+/*
+ * Text-only recognition: no screenshot, so identify
+ * candidates from the written description alone using
+ * the grounded Gemini search flow (SEARCH_MODEL first),
+ * mirroring groundedRecovery. Returns the same shape
+ * as recognize() so the handler pipeline is shared.
+ */
+
+async function recognizeText(clues, key) {
+  const prompt = `
+You are ReelRadar SceneFinder.
+
+Identify the movie or television series a user is
+describing from memory. There is NO screenshot —
+the written description below is the only evidence.
+Use Google Search to check plausible titles against
+the details in the description.
+
+Rules:
+- Base candidates only on the description: plot
+  details, dialogue, performers, setting, era,
+  language or country of origin.
+- Recognize season and episode references as TV clues.
+- Do not invent actors or production titles.
+- If uncertain, provide plausible candidates only when
+  the description gives a recognizable basis.
+- Otherwise return an empty candidates array.
+
+Return JSON only:
+{
+  "imageType": "unknown",
+  "visibleTitle": null,
+  "visualEvidence": "One or two sentences summarizing the scene exactly as the user described it",
+  "dialogue": null,
+  "socialContext": null,
+  "confidence": "Low",
+  "candidates": [
+    {
+      "title": "",
+      "year": null,
+      "type": "movie",
+      "reason": ""
+    }
+  ]
+}
+
+Valid types: movie, tv, null.
+Set dialogue to an exact quote only when the user
+quoted dialogue in the description.
+
+User description: ${clues || 'none'}
+`;
+
+  const result = await geminiFallback(
+    [{ text: prompt }],
+    key,
+    true
+  );
+
+  if (!result.ok) {
+    return {
+      ok: false,
+      status: result.status,
+      data: sanitize({})
+    };
+  }
+
+  const parsed = parseJSON(result.text);
+
+  return parsed
+    ? {
+        ok: true,
+        status: 200,
+        data: sanitize(parsed),
+        model: result.model,
+        fallbackUsed: result.model !== SEARCH_MODEL
+      }
+    : {
+        ok: false,
+        status: 502,
+        data: sanitize({})
+      };
+}
+
 /* ---------- Lens candidate extraction ---------- */
 
 function extractLensHints(lens) {
@@ -1660,10 +1744,31 @@ export default async function handler(req, res) {
       });
     }
 
-    if (!imageData) {
+    /*
+     * Text-only mode: a screenshot is optional when
+     * the user describes the scene in words instead.
+     * An image that was supplied but cannot be parsed
+     * is still rejected exactly as before.
+     */
+
+    const imageSupplied =
+      image !== undefined &&
+      image !== null &&
+      image !== '';
+
+    const textOnly = !imageData;
+
+    if (textOnly && imageSupplied) {
       return send(res, 400, {
         error:
           'Upload a valid JPG, PNG or WebP screenshot'
+      });
+    }
+
+    if (textOnly && !clues.trim()) {
+      return send(res, 400, {
+        error:
+          'Add a screenshot or describe the scene you are looking for'
       });
     }
 
@@ -1676,7 +1781,10 @@ export default async function handler(req, res) {
     const amodbKey =
       process.env.AMODB_API_KEY;
 
-    if (!geminiKey && !lensKey) {
+    if (
+      !geminiKey &&
+      (textOnly || !lensKey)
+    ) {
       return send(res, 503, {
         error:
           'SceneFinder is not configured'
@@ -1689,24 +1797,43 @@ export default async function handler(req, res) {
 
     /* First-pass discovery */
 
-    const [lens, first] = await Promise.all([
-      googleLens(
-        imageData,
-        lensKey
-      ),
+    let lens = null;
+    let first;
 
-      geminiKey
-        ? recognize(
-            imageData,
-            clues,
-            geminiKey
-          )
-        : Promise.resolve({
-            ok: false,
-            status: 503,
-            data: sanitize({})
-          })
-    ]);
+    if (textOnly) {
+      /*
+       * No screenshot: skip Google Lens and identify
+       * candidates from the written clues alone.
+       * Downstream validation, verification and
+       * metadata enrichment are shared with the
+       * image path (lens stays null, which the
+       * pipeline already supports).
+       */
+
+      first = await recognizeText(
+        clues,
+        geminiKey
+      );
+    } else {
+      [lens, first] = await Promise.all([
+        googleLens(
+          imageData,
+          lensKey
+        ),
+
+        geminiKey
+          ? recognize(
+              imageData,
+              clues,
+              geminiKey
+            )
+          : Promise.resolve({
+              ok: false,
+              status: 503,
+              data: sanitize({})
+            })
+      ]);
+    }
 
     const rec = first.data;
 
@@ -1809,14 +1936,15 @@ export default async function handler(req, res) {
     ) {
       recoveryUsed = true;
 
-      const recovered =
-        await recoverCandidates(
-          imageData,
-          rec,
-          lens,
-          clues,
-          geminiKey
-        );
+      const recovered = textOnly
+        ? []
+        : await recoverCandidates(
+            imageData,
+            rec,
+            lens,
+            clues,
+            geminiKey
+          );
 
       recoveryCount +=
         recovered.length;
@@ -2029,18 +2157,22 @@ export default async function handler(req, res) {
       answer =
         `Strong possible match: ${selected.title}. Distinctive evidence supports this identification, but the exact scene is not fully verified.`;
     } else if (selected) {
-      answer =
-        `Possible match: ${selected.title}. The production was identified, but the screenshot remains unverified.`;
+      answer = textOnly
+        ? `Possible match: ${selected.title}. The production was identified, but the described scene remains unverified.`
+        : `Possible match: ${selected.title}. The production was identified, but the screenshot remains unverified.`;
     } else if (lens?.matches?.length) {
       answer =
         'Google Lens found results, but no production could be validated.';
     } else {
-      answer =
-        'No reliable title found. Try another screenshot.';
+      answer = textOnly
+        ? 'No reliable title found. Try describing the scene with more detail.'
+        : 'No reliable title found. Try another screenshot.';
     }
 
     const diagnostics = {
       version: VERSION,
+
+      textOnly,
 
       lensStatus: lens
         ? 'ok'
@@ -2079,7 +2211,7 @@ export default async function handler(req, res) {
       verificationSourceDomains:
         verification?.independentDomains || 0,
 
-      parallelDiscovery: true,
+      parallelDiscovery: !textOnly,
 
       metadataSelection:
         'title_type_year_popularity_poster_context',
