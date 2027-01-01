@@ -1318,6 +1318,229 @@ async function amodb(
   }
 }
 
+/* ---------- Catalogue fallback (AI unavailable) ---------- */
+
+/*
+ * When AI discovery yields no candidates at all, the
+ * written clues can still be searched directly against
+ * the AMODB catalogue. Results are unverified
+ * suggestions only: no scene evidence backs them.
+ */
+
+const CATALOGUE_STOPWORDS = new Set((
+  'a an the and or of in on at to is was are were be ' +
+  'been being with who that this it its he she they ' +
+  'him her his their them then when where which from ' +
+  'into about over under after before not but as by ' +
+  'for are has have had movie film scene series show ' +
+  'episode drama kdrama tv'
+).split(/\s+/));
+
+function catalogueQueries(clues) {
+  const clean = String(clues || '')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  const queries = [];
+
+  const push = value => {
+    const query = String(value || '')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+    if (
+      query.length >= 3 &&
+      !queries.includes(query)
+    ) {
+      queries.push(query);
+    }
+  };
+
+  if (clean) {
+    push(clean.slice(0, 120));
+  }
+
+  const keywords = [
+    ...new Set(
+      (clean.toLowerCase()
+        .match(/[a-z0-9']+/g) || [])
+        .filter(word =>
+          word.length >= 3 &&
+          !CATALOGUE_STOPWORDS.has(word)
+        )
+    )
+  ];
+
+  for (const size of [8, 6, 5, 4, 3, 2]) {
+    if (keywords.length >= 2) {
+      push(
+        keywords
+          .slice(0, Math.min(size, keywords.length))
+          .join(' ')
+      );
+    }
+  }
+
+  return queries.slice(0, 6);
+}
+
+function titleKeywordBonus(title, context) {
+  const words = [
+    ...new Set(
+      String(context || '')
+        .toLowerCase()
+        .match(/[a-z]{4,}/g) || []
+    )
+  ];
+
+  const name =
+    String(title || '').toLowerCase();
+
+  return Math.min(
+    9,
+    words.filter(word =>
+      name.includes(word)
+    ).length * 3
+  );
+}
+
+async function amodbSearch(
+  query,
+  type,
+  key,
+  context = ''
+) {
+  if (!key || !query) {
+    return [];
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(
+    () => controller.abort(),
+    6500
+  );
+
+  try {
+    const url = new URL(
+      `https://api.amodb.dev/3/search/${type}`
+    );
+
+    url.searchParams.set(
+      'query',
+      formatTitle(query)
+    );
+
+    const response = await fetch(url, {
+      headers: {
+        Authorization: `Bearer ${key}`,
+        Accept: 'application/json'
+      },
+      signal: controller.signal
+    });
+
+    if (!response.ok) {
+      console.warn(
+        'AMODB search',
+        type,
+        response.status
+      );
+
+      return [];
+    }
+
+    const data = await response.json();
+
+    return (
+      Array.isArray(data.results)
+        ? data.results
+        : []
+    )
+      .map(item =>
+        movieMetadata(item, '', type)
+      )
+      .filter(item => item.title)
+      .map(item => ({
+        ...item,
+        metadataScore:
+          metadataScore(item, null, context) +
+          titleKeywordBonus(item.title, context)
+      }))
+      .filter(item =>
+        Number.isFinite(item.metadataScore)
+      )
+      .sort((a, b) =>
+        b.metadataScore - a.metadataScore
+      )
+      .slice(0, 8);
+  } catch (error) {
+    console.warn(
+      'AMODB search unavailable',
+      error.message
+    );
+
+    return [];
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function catalogueFallback(clues, key, lens) {
+  if (
+    !key ||
+    !String(clues || '').trim()
+  ) {
+    return [];
+  }
+
+  const found = new Map();
+
+  for (const query of catalogueQueries(clues)) {
+    const rows = await Promise.all([
+      amodbSearch(query, 'movie', key, clues),
+      amodbSearch(query, 'tv', key, clues)
+    ]);
+
+    for (const meta of rows.flat()) {
+      const id =
+        `${meta.type}:${norm(meta.title)}:${meta.year || ''}`;
+
+      const existing = found.get(id);
+
+      if (
+        !existing ||
+        meta.metadataScore >
+          existing.match.metadataScore
+      ) {
+        found.set(id, { match: meta });
+      }
+    }
+
+    if (found.size >= 6) {
+      break;
+    }
+  }
+
+  return [...found.values()]
+    .sort((a, b) =>
+      b.match.metadataScore -
+      a.match.metadataScore
+    )
+    .slice(0, 6)
+    .map(({ match }) => ({
+      title: match.title,
+      year: match.year,
+      type: match.type,
+      reason:
+        'Catalogue match for the written clues. ' +
+        'The AI identifier was unavailable, so this ' +
+        'title has not been scene-checked.',
+      source: 'catalogue',
+      match,
+      typeEvidence: typeEvidence(match.title, lens),
+      lensEvidence: lensEvidence(match.title, lens)
+    }));
+}
+
 async function validateCandidate(
   candidate,
   key,
@@ -1994,6 +2217,32 @@ export default async function handler(req, res) {
       }
     }
 
+    /*
+     * Catalogue fallback: AI discovery produced no
+     * candidates at all, but the written clues can
+     * still be searched directly against AMODB.
+     * These are unverified suggestions, never
+     * scene-verified matches.
+     */
+
+    let catalogueFallbackUsed = false;
+
+    if (
+      !results.length &&
+      !rawCandidates.length &&
+      clues.trim() &&
+      amodbKey
+    ) {
+      results = await catalogueFallback(
+        clues,
+        amodbKey,
+        lens
+      );
+
+      catalogueFallbackUsed =
+        results.length > 0;
+    }
+
     /* V6.0: Verify all validated scene candidates */
 
     let verification = null;
@@ -2001,7 +2250,8 @@ export default async function handler(req, res) {
     if (
       geminiKey &&
       results.length > 0 &&
-      rec.visualEvidence
+      rec.visualEvidence &&
+      !catalogueFallbackUsed
     ) {
       verification = await verifyScene(
         rec,
@@ -2064,6 +2314,7 @@ export default async function handler(req, res) {
 
     const lensVerified = Boolean(
       selected &&
+      !catalogueFallbackUsed &&
       rec.imageType !== 'poster' &&
       sceneProof.exactTitleMatches >= 2 &&
       sceneProof.independentDomains >= 2
@@ -2084,6 +2335,7 @@ export default async function handler(req, res) {
     const strongMatch = Boolean(
       selected &&
       !supported &&
+      !catalogueFallbackUsed &&
       (
         (
           groundedCandidate === selected &&
@@ -2224,7 +2476,9 @@ export default async function handler(req, res) {
 
       recoveryUsed,
       recoveryCount,
-      recoveryMethod
+      recoveryMethod,
+
+      catalogueFallbackUsed
     };
 
     console.log(
@@ -2262,9 +2516,11 @@ export default async function handler(req, res) {
       socialContext:
         rec.socialContext,
 
-      discoveryStatus: first.ok
-        ? 'ok'
-        : 'gemini_unavailable',
+      discoveryStatus: catalogueFallbackUsed
+        ? 'catalogue_fallback'
+        : first.ok
+          ? 'ok'
+          : 'gemini_unavailable',
 
       verificationEvidence: supported
         ? (

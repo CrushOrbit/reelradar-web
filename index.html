@@ -1399,9 +1399,9 @@ window.rrMatureApproved=()=>approved;
  document.getElementById('rrSceneClear')?.addEventListener('click',()=>{if(working)return;reset();file.value='';clues.value='';show('Describe a scene or add a screenshot to find possible titles.');status.textContent='Cleared. Describe a scene or add a screenshot when ready.'});
  async function compress(f){const img=await createImageBitmap(f);try{const scale=Math.min(1,1280/Math.max(img.width,img.height));const canvas=document.createElement('canvas');canvas.width=Math.max(1,Math.round(img.width*scale));canvas.height=Math.max(1,Math.round(img.height*scale));const ctx=canvas.getContext('2d');ctx.fillStyle='#fff';ctx.fillRect(0,0,canvas.width,canvas.height);ctx.drawImage(img,0,0,canvas.width,canvas.height);for(const q of [.78,.62,.46,.32]){const data=canvas.toDataURL('image/jpeg',q);if(data.length<520000)return data}throw Error('Image too large; crop it and retry.')}finally{img.close?.()}}
  const text=(tag,content,cls)=>{const el=document.createElement(tag);el.textContent=content;if(cls)el.className=cls;return el};
- function render(data){result.replaceChildren();const uncertain=data.identificationUncertain!==false;const title=data.title;
+ function render(data){result.replaceChildren();const uncertain=data.identificationUncertain!==false;const title=data.title;const textOnly=data.diagnostics?.textOnly===true;
   result.append(text('h3',title&&!uncertain?'Best supported match':'SceneFinder results'));
-  result.append(text('p',uncertain?'No scene identity was verified. Explore the possible matches below, or try another frame.':'Search evidence supports this candidate, but please confirm the scene independently.','rr-result-caution'));
+  result.append(text('p',uncertain?(textOnly?'No scene identity was verified. Explore the possible matches below, or try describing the scene with more detail.':'No scene identity was verified. Explore the possible matches below, or try another frame.'):'Search evidence supports this candidate, but please confirm the scene independently.','rr-result-caution'));
   const entries=Array.isArray(data.possibleMatches)?data.possibleMatches:[];
   const list=entries.length?entries:(title?[{title,year:data.year,type:data.type,posterUrl:data.posterUrl,overview:data.overview,verified:!uncertain}]:[]);
   for(const item of list.slice(0,6)){if(!item?.title)continue;const card=document.createElement('article');card.className='rr-result-card';const raw=item.posterUrl||item.poster_path||'';const url=raw.startsWith('/')?'https://image.tmdb.org/t/p/w342'+raw:raw;
@@ -1411,7 +1411,7 @@ window.rrMatureApproved=()=>approved;
    if(item.reason)info.append(text('p',item.reason.slice(0,350)));
    const b=text('button','Explore this title on ReelRadar','rr-action');b.type='button';b.addEventListener('click',()=>{const search=document.getElementById('search');if(search){search.value=item.title;location.hash='home';search.dispatchEvent(new Event('input',{bubbles:true}));search.focus()}});info.append(b);card.append(info);result.append(card)
   }
-  if(!list.length)result.append(text('p','No candidates found. Try a different frame, a short dialogue quote, or the original clip link.'));
+  if(!list.length)result.append(text('p',textOnly?'No candidates found. Try describing the scene with more detail — add a line of dialogue, an actor\u2019s name, or where you saw it.':'No candidates found. Try a different frame, a short dialogue quote, or the original clip link.'));
   if(data.visualEvidence)result.append(text('p','Scene details: '+data.visualEvidence));
   if(data.verificationEvidence)result.append(text('p','Evidence: '+data.verificationEvidence));
   const sources=(Array.isArray(data.sources)?data.sources:[]).filter(x=>typeof x==='string'&&/^https:\/\//.test(x));if(sources.length){result.append(text('h4','Sources to review'));const ul=document.createElement('ul');for(const u of sources.slice(0,5)){const li=document.createElement('li'),a=document.createElement('a');a.href=u;a.textContent='Open supporting source';a.target='_blank';a.rel='noopener noreferrer';li.append(a);ul.append(li)}result.append(ul)}
