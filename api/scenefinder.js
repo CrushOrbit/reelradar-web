@@ -13,12 +13,16 @@
  * - Preserves existing frontend response fields
  *
  * Fallback tiers (after Gemini discovery):
+ * - Google-first: the written clues are searched on
+ *   Google via SerpAPI and an AI (Gemini, else the
+ *   second AI) filters the results into candidates;
+ *   if no AI can filter, the result snippets are
+ *   scored directly as plot evidence. Shares the
+ *   Lens SerpAPI quota, hard-capped per request.
  * - Optional second AI via an OpenAI-compatible API
+ *   identifying from the clues alone
  * - Plot-aware AMODB catalogue matcher over the
  *   written clues (title + overview + genres)
- * - Web plot search via SerpAPI as the final tier
- *   (organic result snippets scored as plot evidence;
- *   shares the Lens SerpAPI quota, hard-capped)
  *
  * Environment variables:
  * GEMINI_API_KEY
@@ -774,6 +778,89 @@ function altAiConfig() {
   };
 }
 
+/*
+ * Shared OpenAI-compatible chat-completions call for
+ * the second-AI provider. Returns the raw message
+ * text; callers parse and sanitize it themselves.
+ */
+
+async function callAltAI(prompt, config) {
+  const controller = new AbortController();
+  const timer = setTimeout(
+    () => controller.abort(),
+    15000
+  );
+
+  try {
+    const response = await fetch(
+      `${config.baseUrl}/chat/completions`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${config.key}`
+        },
+        body: JSON.stringify({
+          model: config.model,
+          temperature: 0.1,
+          max_tokens: 3000,
+          response_format: {
+            type: 'json_object'
+          },
+          messages: [
+            { role: 'user', content: prompt }
+          ]
+        }),
+        signal: controller.signal
+      }
+    );
+
+    if (!response.ok) {
+      console.warn(
+        'Alt AI',
+        response.status
+      );
+
+      return {
+        ok: false,
+        status: response.status
+      };
+    }
+
+    const data =
+      await response.json().catch(() => ({}));
+
+    const text =
+      data.choices?.[0]?.message?.content || '';
+
+    if (!text.trim()) {
+      return {
+        ok: false,
+        status: 502
+      };
+    }
+
+    return {
+      ok: true,
+      status: 200,
+      text,
+      model: data.model || config.model
+    };
+  } catch (error) {
+    console.warn(
+      'Alt AI unavailable',
+      error.message
+    );
+
+    return {
+      ok: false,
+      status: 503
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function recognizeAltAI(clues, rec, config) {
   const prompt = `
 You are ReelRadar SceneFinder.
@@ -825,92 +912,42 @@ Visible dialogue from the screenshot:
 ${rec?.dialogue || 'none'}
 `;
 
-  const controller = new AbortController();
-  const timer = setTimeout(
-    () => controller.abort(),
-    15000
+  const result = await callAltAI(
+    prompt,
+    config
   );
 
-  try {
-    const response = await fetch(
-      `${config.baseUrl}/chat/completions`,
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${config.key}`
-        },
-        body: JSON.stringify({
-          model: config.model,
-          temperature: 0.1,
-          max_tokens: 3000,
-          response_format: {
-            type: 'json_object'
-          },
-          messages: [
-            { role: 'user', content: prompt }
-          ]
-        }),
-        signal: controller.signal
-      }
-    );
-
-    if (!response.ok) {
-      console.warn(
-        'Alt AI',
-        response.status
-      );
-
-      return {
-        ok: false,
-        status: response.status,
-        data: sanitize({})
-      };
-    }
-
-    const data =
-      await response.json().catch(() => ({}));
-
-    const text =
-      data.choices?.[0]?.message?.content || '';
-
-    const parsed = parseJSON(text);
-
-    if (!parsed) {
-      return {
-        ok: false,
-        status: 502,
-        data: sanitize({})
-      };
-    }
-
-    const clean = sanitize(parsed);
-
-    clean.candidates = clean.candidates.map(x => ({
-      ...x,
-      source: 'alt_ai'
-    }));
-
-    return {
-      ok: true,
-      status: 200,
-      data: clean,
-      model: data.model || config.model
-    };
-  } catch (error) {
-    console.warn(
-      'Alt AI unavailable',
-      error.message
-    );
-
+  if (!result.ok) {
     return {
       ok: false,
-      status: 503,
+      status: result.status,
       data: sanitize({})
     };
-  } finally {
-    clearTimeout(timer);
   }
+
+  const parsed = parseJSON(result.text);
+
+  if (!parsed) {
+    return {
+      ok: false,
+      status: 502,
+      data: sanitize({})
+    };
+  }
+
+  const clean = sanitize(parsed);
+
+  clean.candidates = clean.candidates.map(x => ({
+    ...x,
+    source: 'alt_ai'
+  }));
+
+  return {
+    ok: true,
+    status: 200,
+    data: clean,
+    model: result.model
+  };
 }
 
 /* ---------- Lens candidate extraction ---------- */
@@ -2112,22 +2149,30 @@ async function catalogueFallback(clues, key, lens) {
     });
 }
 
-/* ---------- Web plot search (final fallback) ---------- */
+/* ---------- Google-first web search ---------- */
 
 /*
- * Last resort: when Gemini discovery, the second-AI
- * tier and the AMODB catalogue matcher all come up
- * empty, the written clues are searched on the open
- * web through SerpAPI — the same key Google Lens
- * uses, so the quota is shared and searches are
- * hard-capped per request. Organic result snippets
- * act as plot evidence: candidate titles are cleaned
- * out of result titles, scored with the same
- * plot-concept matcher as the catalogue tier, then
- * validated against AMODB for poster and metadata.
- * A title AMODB cannot match is still returned with
- * its web title and snippet, but no poster. Results
- * are unverified suggestions only.
+ * When the written clues have produced no validated
+ * candidate yet, the clues are searched on Google
+ * through SerpAPI — the same key Google Lens uses,
+ * so the quota is shared and searches are
+ * hard-capped per request. An AI then filters the
+ * results: Gemini first, else the second AI. The
+ * filter sees the cleaned result titles, snippets
+ * and sources, selects the real productions that
+ * match the description and rejects listicles,
+ * roundups and social or forum pages. Its picks run
+ * through the same merge/validate/verify pipeline
+ * as any other candidates.
+ *
+ * If no AI can filter, the same result pool is
+ * scored directly: organic snippets act as plot
+ * evidence for the plot-concept matcher, and the
+ * best titles are validated against AMODB for
+ * poster and metadata. A title AMODB cannot match
+ * is still returned with its web title, but no
+ * poster. Scoring-path results are unverified
+ * suggestions only.
  */
 
 const WEB_PLOT_MAX_SEARCHES = 3;
@@ -2183,7 +2228,10 @@ const WEB_DOMAIN_BLOCKLIST = new Set([
   'duckduckgo.com'
 ]);
 
-function webPlotQueries(clues) {
+function webPlotQueries(
+  clues,
+  maxSearches = WEB_PLOT_MAX_SEARCHES
+) {
   const clean = String(clues || '')
     .replace(/\s+/g, ' ')
     .trim();
@@ -2263,7 +2311,7 @@ function webPlotQueries(clues) {
     );
   }
 
-  return queries.slice(0, WEB_PLOT_MAX_SEARCHES);
+  return queries.slice(0, maxSearches);
 }
 
 async function serpApiWebSearch(query, key) {
@@ -2431,14 +2479,31 @@ function inferWebType(domain, text) {
   return null;
 }
 
-async function webPlotFallback(
+/*
+ * The one web-search code path: run the clue
+ * queries through SerpAPI Google search and build
+ * the cleaned candidate pool shared by the AI
+ * filter and the scoring path. Entries keep their
+ * snippet and link so the filter can judge them.
+ */
+
+async function googleFirstSearch(
   clues,
   key,
-  amodbKey,
-  lens
+  maxSearches = WEB_PLOT_MAX_SEARCHES
 ) {
+  if (!key) {
+    return {
+      entries: [],
+      status: 'not_configured'
+    };
+  }
+
   const concepts = detectPlotConcepts(clues);
-  const queries = webPlotQueries(clues);
+  const queries = webPlotQueries(
+    clues,
+    maxSearches
+  );
 
   const pool = new Map();
   let anySuccess = false;
@@ -2513,6 +2578,8 @@ async function webPlotFallback(
             `${row.title || ''} ${snippet}`
           ),
           domain,
+          link,
+          snippet,
           score,
           evidence: plot.evidence,
           position: index
@@ -2532,10 +2599,29 @@ async function webPlotFallback(
   }
 
   if (!anySuccess) {
-    return { results: [], status: 'error' };
+    return { entries: [], status: 'error' };
   }
 
-  let candidates = [...pool.values()];
+  return {
+    entries: [...pool.values()],
+    status: 'ok'
+  };
+}
+
+/*
+ * Scoring path: no AI could filter the Google-first
+ * pool, so rank it with the plot-concept matcher and
+ * validate the best titles against AMODB, exactly
+ * like the previous final web tier.
+ */
+
+async function webPlotFallback(
+  clues,
+  entries,
+  amodbKey,
+  lens
+) {
+  let candidates = [...entries];
 
   /*
    * Same filtering philosophy as the catalogue
@@ -2632,12 +2718,194 @@ async function webPlotFallback(
     results.push(item);
   }
 
+  return results.slice(
+    0,
+    WEB_PLOT_MAX_CANDIDATES
+  );
+}
+
+/* ---------- Google-first AI filter ---------- */
+
+/*
+ * The AI filter judges the Google-first pool: it
+ * receives the clues and a numbered list of the
+ * cleaned results (title, year, type hint, source
+ * domain, snippet) and returns candidates in the
+ * standard sanitize() schema, tagged google_ai.
+ * Gemini filters first; the second AI is the
+ * backup filter. Both are instructed to select
+ * only real productions and to ground every reason
+ * in the snippet evidence.
+ */
+
+const GOOGLE_FILTER_MAX_RESULTS = 12;
+
+function googleFilterPrompt(clues, entries, rec) {
+  const list = entries
+    .slice(0, GOOGLE_FILTER_MAX_RESULTS)
+    .map((entry, index) => {
+      const meta = [
+        entry.year || null,
+        entry.type || null,
+        entry.domain
+      ]
+        .filter(Boolean)
+        .join(', ');
+
+      return (
+        `${index + 1}. ${entry.title}` +
+        (meta ? ` (${meta})` : '') +
+        `\n   ${entry.snippet || 'No summary available.'}`
+      );
+    })
+    .join('\n');
+
+  return `
+You are ReelRadar SceneFinder.
+
+A user described a movie or television series they
+are trying to remember. Google was searched with
+that description and returned the results below.
+Your job is to FILTER those results: decide which
+ones are the actual production the user means.
+
+Rules:
+- Select only real movies or TV series whose plot,
+  cast or premise in the result summary matches
+  the description.
+- Reject listicles and roundups ("best ...",
+  "top 10 ..."), "what movie is this" forum or
+  Q&A threads, social-media posts, news articles
+  and index or category pages, even when they
+  mention a matching title.
+- Rank the strongest match first.
+- Ground every reason in the summary evidence:
+  say which details from the description the
+  summary confirms. Do not add facts that appear
+  in neither the description nor the summaries.
+- If no result is a real matching production,
+  return an empty candidates array.
+
+Return JSON only:
+{
+  "imageType": "unknown",
+  "visibleTitle": null,
+  "visualEvidence": "One or two sentences summarizing the scene exactly as described",
+  "dialogue": null,
+  "socialContext": null,
+  "confidence": "Low",
+  "candidates": [
+    {
+      "title": "",
+      "year": null,
+      "type": "movie",
+      "reason": ""
+    }
+  ]
+}
+
+Valid types: movie, tv, null.
+
+User description: ${clues || 'none'}
+
+Screenshot description from first-pass analysis:
+${rec?.visualEvidence || 'none'}
+
+Visible dialogue from the screenshot:
+${rec?.dialogue || 'none'}
+
+Google results:
+${list}
+`;
+}
+
+async function filterGoogleResults(
+  clues,
+  entries,
+  rec,
+  key
+) {
+  const result = await geminiFallback(
+    [{ text: googleFilterPrompt(clues, entries, rec) }],
+    key,
+    false
+  );
+
+  if (!result.ok) {
+    return {
+      ok: false,
+      status: result.status,
+      data: sanitize({})
+    };
+  }
+
+  const parsed = parseJSON(result.text);
+
+  if (!parsed) {
+    return {
+      ok: false,
+      status: 502,
+      data: sanitize({})
+    };
+  }
+
+  const clean = sanitize(parsed);
+
+  clean.candidates = clean.candidates.map(x => ({
+    ...x,
+    source: 'google_ai'
+  }));
+
   return {
-    results: results.slice(
-      0,
-      WEB_PLOT_MAX_CANDIDATES
-    ),
-    status: 'ok'
+    ok: true,
+    status: 200,
+    data: clean,
+    model: result.model,
+    fallbackUsed: result.model !== MODEL
+  };
+}
+
+async function filterGoogleResultsAltAI(
+  clues,
+  entries,
+  rec,
+  config
+) {
+  const result = await callAltAI(
+    googleFilterPrompt(clues, entries, rec),
+    config
+  );
+
+  if (!result.ok) {
+    return {
+      ok: false,
+      status: result.status,
+      data: sanitize({})
+    };
+  }
+
+  const parsed = parseJSON(result.text);
+
+  if (!parsed) {
+    return {
+      ok: false,
+      status: 502,
+      data: sanitize({})
+    };
+  }
+
+  const clean = sanitize(parsed);
+
+  clean.candidates = clean.candidates.map(x => ({
+    ...x,
+    source: 'google_ai'
+  }));
+
+  return {
+    ok: true,
+    status: 200,
+    data: clean,
+    model: result.model
   };
 }
 
@@ -2958,6 +3226,7 @@ function mergeCandidates(candidates) {
       poster: 6,
       lens_ai: 5,
       gemini: 4,
+      google_ai: 4,
       recovery: 3,
       alt_ai: 3,
       grounded_recovery: 2,
@@ -3322,6 +3591,120 @@ export default async function handler(req, res) {
     }
 
     /*
+     * Google-first tier: discovery and recovery
+     * produced no validated candidates, but there
+     * are written clues. Search Google with the
+     * clues first, then let an AI filter the
+     * results — Gemini, else the second AI. Filter
+     * picks merge into the candidate pool and are
+     * validated like any other candidates. If no
+     * AI can filter, the same pool is scored
+     * directly as plot evidence (the web plot
+     * path). If Google itself returns nothing or
+     * errors, the chain below runs untouched.
+     */
+
+    let googleFirst = false;
+    let filterAi = 'none';
+    let webSearchStatus = 'skipped';
+    let webPlotStatus = 'skipped';
+    let webPlotFallbackUsed = false;
+    let googleFilterUsed = false;
+
+    if (!results.length && clues.trim()) {
+      googleFirst = true;
+
+      if (!lensKey) {
+        webSearchStatus = 'not_configured';
+        webPlotStatus = 'not_configured';
+      } else {
+        const google = await googleFirstSearch(
+          clues,
+          lensKey,
+          textOnly
+            ? WEB_PLOT_MAX_SEARCHES
+            : 2
+        );
+
+        webSearchStatus = google.status;
+
+        if (google.entries.length) {
+          let filtered = null;
+          let filterProvider = null;
+
+          if (geminiKey) {
+            const geminiFilter =
+              await filterGoogleResults(
+                clues,
+                google.entries,
+                rec,
+                geminiKey
+              );
+
+            if (
+              geminiFilter.ok &&
+              geminiFilter.data.candidates.length
+            ) {
+              filtered = geminiFilter;
+              filterProvider = 'gemini';
+            }
+          }
+
+          if (!filtered && altConfig.key) {
+            const altFilter =
+              await filterGoogleResultsAltAI(
+                clues,
+                google.entries,
+                rec,
+                altConfig
+              );
+
+            if (
+              altFilter.ok &&
+              altFilter.data.candidates.length
+            ) {
+              filtered = altFilter;
+              filterProvider = 'groq';
+            }
+          }
+
+          if (filtered) {
+            filterAi = filterProvider;
+            googleFilterUsed = true;
+
+            rawCandidates =
+              mergeCandidates([
+                ...rawCandidates,
+                ...filtered.data.candidates
+              ]);
+
+            results = await validateAll(
+              rawCandidates
+            );
+          }
+
+          if (!results.length) {
+            const scored = await webPlotFallback(
+              clues,
+              google.entries,
+              amodbKey,
+              lens
+            );
+
+            if (scored.length) {
+              filterAi = 'scoring';
+              webPlotStatus = 'ok';
+              webPlotFallbackUsed = true;
+              results = scored;
+            }
+          }
+        } else if (google.status === 'error') {
+          webPlotStatus = 'error';
+        }
+      }
+    }
+
+    /*
      * Second-AI tier: Gemini discovery (including
      * recovery) produced no validated candidates. If
      * an alternative AI provider is configured, ask it
@@ -3396,43 +3779,6 @@ export default async function handler(req, res) {
 
       catalogueFallbackUsed =
         results.length > 0;
-    }
-
-    /*
-     * Web plot search: the final tier. Gemini, the
-     * second AI and the catalogue matcher all came
-     * up empty, so the clues are searched on the
-     * open web via SerpAPI and the result snippets
-     * are scored as plot evidence. Unverified
-     * suggestions only, exactly like the catalogue
-     * tier, and never scene-verified below.
-     */
-
-    let webPlotStatus = 'skipped';
-    let webPlotFallbackUsed = false;
-
-    if (
-      !results.length &&
-      !rawCandidates.length &&
-      clues.trim()
-    ) {
-      if (!lensKey) {
-        webPlotStatus = 'not_configured';
-      } else {
-        const webPlot = await webPlotFallback(
-          clues,
-          lensKey,
-          amodbKey,
-          lens
-        );
-
-        webPlotStatus = webPlot.status;
-
-        results = webPlot.results;
-
-        webPlotFallbackUsed =
-          results.length > 0;
-      }
     }
 
     /* V6.0: Verify all validated scene candidates */
@@ -3677,7 +4023,13 @@ export default async function handler(req, res) {
 
       catalogueFallbackUsed,
 
-      webPlotStatus
+      webPlotStatus,
+
+      googleFirst,
+
+      filterAi,
+
+      webSearchStatus
     };
 
     console.log(
@@ -3720,6 +4072,7 @@ export default async function handler(req, res) {
         : catalogueFallbackUsed
           ? 'catalogue_fallback'
           : first.ok ||
+              (googleFilterUsed && results.length) ||
               (altAiStatus === 'ok' && results.length)
             ? 'ok'
             : 'gemini_unavailable',
