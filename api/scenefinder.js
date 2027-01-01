@@ -12,6 +12,11 @@
  * - Separates scene verification from metadata matching
  * - Preserves existing frontend response fields
  *
+ * Fallback tiers (after Gemini discovery):
+ * - Optional second AI via an OpenAI-compatible API
+ * - Plot-aware AMODB catalogue matcher over the
+ *   written clues (title + overview + genres)
+ *
  * Environment variables:
  * GEMINI_API_KEY
  * SERPAPI_API_KEY
@@ -19,6 +24,9 @@
  * SCENEFINDER_MODEL (optional)
  * SCENEFINDER_SEARCH_MODEL (optional)
  * SCENEFINDER_FALLBACK_MODELS (optional)
+ * ALT_AI_API_KEY (optional, enables second-AI tier)
+ * ALT_AI_BASE_URL (optional, default Groq)
+ * ALT_AI_MODEL (optional, default llama-3.3-70b-versatile)
  */
 
 const VERSION = '6.0';
@@ -728,6 +736,180 @@ User description: ${clues || 'none'}
       };
 }
 
+/* ---------- Alternative AI (second provider) ---------- */
+
+/*
+ * Optional second-AI tier, tried when Gemini discovery
+ * produced no validated candidates and before the
+ * catalogue fallback. Uses any OpenAI-compatible
+ * chat-completions endpoint, configured only by env:
+ *
+ *   ALT_AI_API_KEY   (required to enable the tier)
+ *   ALT_AI_BASE_URL  (default https://api.groq.com/openai/v1)
+ *   ALT_AI_MODEL     (default llama-3.3-70b-versatile)
+ *
+ * Text-only: the provider receives the written clues
+ * plus any first-pass screenshot description, never
+ * the image itself. Its candidates are parsed and
+ * sanitized exactly like Gemini candidates and then
+ * run through the same merge/validate/verify pipeline.
+ */
+
+function altAiConfig() {
+  return {
+    key:
+      process.env.ALT_AI_API_KEY || '',
+
+    baseUrl: (
+      process.env.ALT_AI_BASE_URL ||
+      'https://api.groq.com/openai/v1'
+    ).replace(/\/+$/, ''),
+
+    model:
+      process.env.ALT_AI_MODEL ||
+      'llama-3.3-70b-versatile'
+  };
+}
+
+async function recognizeAltAI(clues, rec, config) {
+  const prompt = `
+You are ReelRadar SceneFinder.
+
+Identify the movie or television series a user is
+trying to remember. You are given a written
+description and, when available, a description of a
+screenshot produced by another vision model. There
+is no image attached to this request.
+
+Rules:
+- Base candidates only on the supplied text: plot
+  details, dialogue, performers, setting, era,
+  language or country of origin.
+- Recognize season and episode references as TV clues.
+- Do not invent actors or production titles.
+- If uncertain, provide plausible candidates only when
+  the description gives a recognizable basis.
+- Otherwise return an empty candidates array.
+
+Return JSON only:
+{
+  "imageType": "unknown",
+  "visibleTitle": null,
+  "visualEvidence": "One or two sentences summarizing the scene exactly as described",
+  "dialogue": null,
+  "socialContext": null,
+  "confidence": "Low",
+  "candidates": [
+    {
+      "title": "",
+      "year": null,
+      "type": "movie",
+      "reason": ""
+    }
+  ]
+}
+
+Valid types: movie, tv, null.
+Set dialogue to an exact quote only when the user
+quoted dialogue in the description.
+
+User description: ${clues || 'none'}
+
+Screenshot description from first-pass analysis:
+${rec?.visualEvidence || 'none'}
+
+Visible dialogue from the screenshot:
+${rec?.dialogue || 'none'}
+`;
+
+  const controller = new AbortController();
+  const timer = setTimeout(
+    () => controller.abort(),
+    15000
+  );
+
+  try {
+    const response = await fetch(
+      `${config.baseUrl}/chat/completions`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${config.key}`
+        },
+        body: JSON.stringify({
+          model: config.model,
+          temperature: 0.1,
+          max_tokens: 1200,
+          response_format: {
+            type: 'json_object'
+          },
+          messages: [
+            { role: 'user', content: prompt }
+          ]
+        }),
+        signal: controller.signal
+      }
+    );
+
+    if (!response.ok) {
+      console.warn(
+        'Alt AI',
+        response.status
+      );
+
+      return {
+        ok: false,
+        status: response.status,
+        data: sanitize({})
+      };
+    }
+
+    const data =
+      await response.json().catch(() => ({}));
+
+    const text =
+      data.choices?.[0]?.message?.content || '';
+
+    const parsed = parseJSON(text);
+
+    if (!parsed) {
+      return {
+        ok: false,
+        status: 502,
+        data: sanitize({})
+      };
+    }
+
+    const clean = sanitize(parsed);
+
+    clean.candidates = clean.candidates.map(x => ({
+      ...x,
+      source: 'alt_ai'
+    }));
+
+    return {
+      ok: true,
+      status: 200,
+      data: clean,
+      model: data.model || config.model
+    };
+  } catch (error) {
+    console.warn(
+      'Alt AI unavailable',
+      error.message
+    );
+
+    return {
+      ok: false,
+      status: 503,
+      data: sanitize({})
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /* ---------- Lens candidate extraction ---------- */
 
 function extractLensHints(lens) {
@@ -1322,8 +1504,13 @@ async function amodb(
 
 /*
  * When AI discovery yields no candidates at all, the
- * written clues can still be searched directly against
- * the AMODB catalogue. Results are unverified
+ * written clues are matched directly against the
+ * AMODB catalogue. AMODB search itself only matches
+ * titles, so plot concepts from the clues first
+ * generate extra searches to surface candidate titles;
+ * each surfaced title is then scored against its plot
+ * summary (overview), genres and title, and the match
+ * evidence is reported. Results are unverified
  * suggestions only: no scene evidence backs them.
  */
 
@@ -1335,6 +1522,232 @@ const CATALOGUE_STOPWORDS = new Set((
   'for are has have had movie film scene series show ' +
   'episode drama kdrama tv'
 ).split(/\s+/));
+
+/*
+ * Plot concepts: common scene-description language
+ * mapped to the words a catalogue plot summary is
+ * likely to use. Triggers detect the concept in the
+ * user's clues; terms are searched for in candidate
+ * overviews and titles; queries give the (title-based)
+ * AMODB search a chance to surface relevant titles.
+ */
+
+const PLOT_CONCEPTS = [
+  {
+    id: 'military',
+    triggers: [
+      /\bsoldiers?\b/i,
+      /\bmilitary\b/i,
+      /\barmy\b/i,
+      /\bveterans?\b/i,
+      /\bspecial forces\b/i,
+      /\bcommando\b/i,
+      /\bex[-\s]?soldier\b/i
+    ],
+    terms: [
+      'special forces',
+      'special-forces',
+      'military',
+      'soldier',
+      'army',
+      'veteran'
+    ],
+    queries: ['soldier', 'special forces']
+  },
+  {
+    id: 'disguise',
+    triggers: [
+      /\bdisguis\w*\b/i,
+      /\bcross[-\s]?dress\w*\b/i,
+      /\bundercover\b/i,
+      /\bpretend(?:s|ing|ed)? to be\b/i,
+      /\bposing as\b/i,
+      /\bdressed as a (?:man|woman|boy|girl)\b/i
+    ],
+    terms: [
+      'undercover',
+      'male secretary',
+      'disguise',
+      'disguised',
+      'pretends to be',
+      'posing as',
+      'secret identity'
+    ],
+    queries: ['disguise', 'undercover']
+  },
+  {
+    id: 'rich_man',
+    triggers: [
+      /\brich (?:man|guy|boy|heir|ceo)\b/i,
+      /\bchaebol\b/i,
+      /\bbillionaire\b/i,
+      /\bmillionaire\b/i,
+      /\bwealthy\b/i,
+      /\bceo\b/i,
+      /\bheir\b/i
+    ],
+    terms: [
+      'chaebol',
+      'billionaire',
+      'heir',
+      'successor',
+      'ceo',
+      'wealthy',
+      'rich'
+    ],
+    queries: ['heir']
+  },
+  {
+    id: 'poor_girl',
+    triggers: [
+      /\bpoor (?:girl|woman|family)\b/i,
+      /\bworking[-\s]class\b/i,
+      /\bordinary (?:girl|woman)\b/i
+    ],
+    terms: [
+      'working-class',
+      'working class',
+      'ordinary',
+      'poor'
+    ],
+    queries: []
+  },
+  {
+    id: 'bodyguard',
+    triggers: [/\bbodyguards?\b/i],
+    terms: ['bodyguard'],
+    queries: ['bodyguard']
+  },
+  {
+    id: 'secretary',
+    triggers: [/\bsecretar(?:y|ies)\b/i],
+    terms: ['secretary'],
+    queries: ['secretary']
+  },
+  {
+    id: 'contract_marriage',
+    triggers: [
+      /\bcontract marriage\b/i,
+      /\bfake marriage\b/i,
+      /\bmarriage contract\b/i
+    ],
+    terms: [
+      'contract marriage',
+      'marriage contract',
+      'fake marriage',
+      'contract'
+    ],
+    queries: ['contract marriage']
+  },
+  {
+    id: 'revenge',
+    triggers: [
+      /\brevenge\b/i,
+      /\bvengeance\b/i,
+      /\baveng\w*\b/i
+    ],
+    terms: ['revenge', 'vengeance', 'avenge'],
+    queries: ['revenge']
+  },
+  {
+    id: 'amnesia',
+    triggers: [
+      /\bamnesia\b/i,
+      /\bloses? (?:his|her|their) memory\b/i,
+      /\bmemory loss\b/i,
+      /\bforgets (?:who|everything)\b/i
+    ],
+    terms: ['amnesia', 'memory', 'forgets'],
+    queries: ['amnesia']
+  },
+  {
+    id: 'twins',
+    triggers: [
+      /\btwins?\b/i,
+      /\bidentical (?:brother|sister|twin)\b/i
+    ],
+    terms: ['twin', 'twins', 'identical'],
+    queries: ['twin']
+  },
+  {
+    id: 'time_travel',
+    triggers: [
+      /\btime[-\s]travel\w*\b/i,
+      /\btravels? (?:back|forward) in time\b/i,
+      /\bsent back in time\b/i,
+      /\brelives the same day\b/i
+    ],
+    terms: [
+      'time travel',
+      'travels back',
+      'sent back in time',
+      'past'
+    ],
+    queries: ['time travel']
+  }
+];
+
+function detectPlotConcepts(clues) {
+  const text = String(clues || '');
+
+  return PLOT_CONCEPTS.filter(concept =>
+    concept.triggers.some(pattern =>
+      pattern.test(text)
+    )
+  );
+}
+
+/* TMDB genre ids, as returned by AMODB search rows. */
+
+const TMDB_GENRES = {
+  28: 'Action',
+  12: 'Adventure',
+  16: 'Animation',
+  35: 'Comedy',
+  80: 'Crime',
+  99: 'Documentary',
+  18: 'Drama',
+  10751: 'Family',
+  14: 'Fantasy',
+  36: 'History',
+  27: 'Horror',
+  10402: 'Music',
+  9648: 'Mystery',
+  10749: 'Romance',
+  878: 'Science Fiction',
+  10770: 'TV Movie',
+  53: 'Thriller',
+  10752: 'War',
+  37: 'Western',
+  10759: 'Action & Adventure',
+  10762: 'Kids',
+  10763: 'News',
+  10764: 'Reality',
+  10765: 'Sci-Fi & Fantasy',
+  10766: 'Soap',
+  10767: 'Talk',
+  10768: 'War & Politics'
+};
+
+function genreNames(item) {
+  const names = (
+    Array.isArray(item?.genre_ids)
+      ? item.genre_ids
+      : []
+  )
+    .map(id => TMDB_GENRES[id])
+    .filter(Boolean);
+
+  if (!names.length && Array.isArray(item?.genres)) {
+    for (const genre of item.genres) {
+      if (genre?.name) {
+        names.push(genre.name);
+      }
+    }
+  }
+
+  return names;
+}
 
 function catalogueQueries(clues) {
   const clean = String(clues || '')
@@ -1371,6 +1784,19 @@ function catalogueQueries(clues) {
     )
   ];
 
+  /*
+   * Concept queries come early: AMODB search matches
+   * titles only, and a single concept word (for
+   * example "disguise") is far more likely to surface
+   * the right title than a long keyword string.
+   */
+
+  for (const concept of detectPlotConcepts(clean)) {
+    for (const query of concept.queries) {
+      push(query);
+    }
+  }
+
   for (const size of [8, 6, 5, 4, 3, 2]) {
     if (keywords.length >= 2) {
       push(
@@ -1381,7 +1807,19 @@ function catalogueQueries(clues) {
     }
   }
 
-  return queries.slice(0, 6);
+  /* De-inflected keyword variants: disguised -> disguise. */
+
+  for (const word of keywords) {
+    if (word.endsWith('ed') && word.length > 4) {
+      push(word.slice(0, -1));
+    }
+
+    if (word.endsWith('ing') && word.length > 6) {
+      push(word.slice(0, -3));
+    }
+  }
+
+  return queries.slice(0, 8);
 }
 
 function titleKeywordBonus(title, context) {
@@ -1455,15 +1893,17 @@ async function amodbSearch(
         ? data.results
         : []
     )
-      .map(item =>
-        movieMetadata(item, '', type)
-      )
-      .filter(item => item.title)
       .map(item => ({
-        ...item,
+        meta: movieMetadata(item, '', type),
+        genres: genreNames(item)
+      }))
+      .filter(({ meta }) => meta.title)
+      .map(({ meta, genres }) => ({
+        ...meta,
+        genres,
         metadataScore:
-          metadataScore(item, null, context) +
-          titleKeywordBonus(item.title, context)
+          metadataScore(meta, null, context) +
+          titleKeywordBonus(meta.title, context)
       }))
       .filter(item =>
         Number.isFinite(item.metadataScore)
@@ -1484,6 +1924,100 @@ async function amodbSearch(
   }
 }
 
+/*
+ * Score one catalogue row against the plot concepts
+ * detected in the clues. Overview (plot) hits weigh
+ * most, then title hits, plus a small bonus when a
+ * clue keyword names one of the title's genres.
+ * Returns the matched terms as human-readable
+ * evidence, longest first, with any term that is a
+ * substring of a longer kept term dropped.
+ */
+
+function plotMatch(meta, concepts, clues) {
+  const overview =
+    String(meta.overview || '').toLowerCase();
+
+  const title =
+    String(meta.title || '').toLowerCase();
+
+  const genreText = (meta.genres || [])
+    .join(' ')
+    .toLowerCase();
+
+  let score = 0;
+  const evidence = [];
+
+  for (const concept of concepts) {
+    const overviewHits = concept.terms.filter(
+      term => overview.includes(term)
+    );
+
+    if (overviewHits.length) {
+      score +=
+        12 +
+        Math.min(
+          9,
+          (overviewHits.length - 1) * 3
+        );
+
+      evidence.push(...overviewHits);
+
+      continue;
+    }
+
+    const titleHits = concept.terms.filter(
+      term => title.includes(term)
+    );
+
+    if (titleHits.length) {
+      score += 6;
+
+      evidence.push(...titleHits);
+    }
+  }
+
+  if (genreText) {
+    const words = [
+      ...new Set(
+        String(clues || '')
+          .toLowerCase()
+          .match(/[a-z]{4,}/g) || []
+      )
+    ].filter(word =>
+      !CATALOGUE_STOPWORDS.has(word)
+    );
+
+    const genreHits = words.filter(word =>
+      genreText.includes(word)
+    );
+
+    score += Math.min(
+      6,
+      genreHits.length * 3
+    );
+  }
+
+  const unique = [
+    ...new Set(
+      evidence.map(term =>
+        term.replace(/-/g, ' ')
+      )
+    )
+  ];
+
+  const cleaned = unique.filter(term =>
+    !unique.some(other =>
+      other !== term && other.includes(term)
+    )
+  );
+
+  return {
+    score,
+    evidence: cleaned.slice(0, 5)
+  };
+}
+
 async function catalogueFallback(clues, key, lens) {
   if (
     !key ||
@@ -1491,6 +2025,9 @@ async function catalogueFallback(clues, key, lens) {
   ) {
     return [];
   }
+
+  const concepts =
+    detectPlotConcepts(clues);
 
   const found = new Map();
 
@@ -1504,41 +2041,72 @@ async function catalogueFallback(clues, key, lens) {
       const id =
         `${meta.type}:${norm(meta.title)}:${meta.year || ''}`;
 
+      const plot = plotMatch(meta, concepts, clues);
+
+      const score =
+        meta.metadataScore + plot.score;
+
       const existing = found.get(id);
 
       if (
         !existing ||
-        meta.metadataScore >
-          existing.match.metadataScore
+        score > existing.score
       ) {
-        found.set(id, { match: meta });
+        found.set(id, {
+          match: meta,
+          score,
+          evidence: plot.evidence
+        });
       }
     }
 
-    if (found.size >= 6) {
+    if (found.size >= 10) {
       break;
     }
   }
 
-  return [...found.values()]
-    .sort((a, b) =>
-      b.match.metadataScore -
-      a.match.metadataScore
-    )
+  let pool = [...found.values()];
+
+  /*
+   * When at least one title carries real plot or
+   * title evidence, drop the titles that matched
+   * nothing at all; otherwise keep the previous
+   * behaviour of best catalogue scores overall.
+   */
+
+  const evidenced = pool.filter(item =>
+    item.evidence.length > 0 ||
+    titleKeywordBonus(item.match.title, clues) > 0
+  );
+
+  if (evidenced.length) {
+    pool = evidenced;
+  }
+
+  return pool
+    .sort((a, b) => b.score - a.score)
     .slice(0, 6)
-    .map(({ match }) => ({
-      title: match.title,
-      year: match.year,
-      type: match.type,
-      reason:
-        'Catalogue match for the written clues. ' +
-        'The AI identifier was unavailable, so this ' +
-        'title has not been scene-checked.',
-      source: 'catalogue',
-      match,
-      typeEvidence: typeEvidence(match.title, lens),
-      lensEvidence: lensEvidence(match.title, lens)
-    }));
+    .map(({ match, evidence }) => {
+      const { genres, ...cleanMatch } = match;
+
+      return {
+        title: match.title,
+        year: match.year,
+        type: match.type,
+        reason: evidence.length
+          ? `Plot matches: ${evidence.join(', ')}. ` +
+            'Catalogue suggestion only: the AI ' +
+            'identifier was unavailable, so this ' +
+            'title has not been scene-checked.'
+          : 'Catalogue match for the written clues. ' +
+            'The AI identifier was unavailable, so this ' +
+            'title has not been scene-checked.',
+        source: 'catalogue',
+        match: cleanMatch,
+        typeEvidence: typeEvidence(match.title, lens),
+        lensEvidence: lensEvidence(match.title, lens)
+      };
+    });
 }
 
 async function validateCandidate(
@@ -1859,6 +2427,7 @@ function mergeCandidates(candidates) {
       lens_ai: 5,
       gemini: 4,
       recovery: 3,
+      alt_ai: 3,
       grounded_recovery: 2,
       lens: 1
     };
@@ -2004,8 +2573,11 @@ export default async function handler(req, res) {
     const amodbKey =
       process.env.AMODB_API_KEY;
 
+    const altConfig = altAiConfig();
+
     if (
       !geminiKey &&
+      !altConfig.key &&
       (textOnly || !lensKey)
     ) {
       return send(res, 503, {
@@ -2214,6 +2786,57 @@ export default async function handler(req, res) {
           await validateAll(
             rawCandidates
           );
+      }
+    }
+
+    /*
+     * Second-AI tier: Gemini discovery (including
+     * recovery) produced no validated candidates. If
+     * an alternative AI provider is configured, ask it
+     * for candidates from the written clues and any
+     * first-pass screenshot description, then run them
+     * through the same validation pipeline. Any
+     * failure falls through to the catalogue fallback.
+     */
+
+    let altAiStatus = 'skipped';
+    let altAiModel = null;
+
+    if (!results.length) {
+      if (!altConfig.key) {
+        altAiStatus = 'not_configured';
+      } else if (
+        clues.trim() ||
+        rec.visualEvidence ||
+        rec.dialogue
+      ) {
+        const alt = await recognizeAltAI(
+          clues,
+          rec,
+          altConfig
+        );
+
+        if (alt.ok) {
+          altAiStatus = 'ok';
+          altAiModel = alt.model || null;
+
+          if (alt.data.candidates.length) {
+            rawCandidates =
+              mergeCandidates([
+                ...rawCandidates,
+                ...alt.data.candidates
+              ]);
+
+            results = await validateAll(
+              rawCandidates
+            );
+          }
+        } else {
+          altAiStatus =
+            alt.status === 429
+              ? 'unavailable_429'
+              : 'error';
+        }
       }
     }
 
@@ -2478,6 +3101,8 @@ export default async function handler(req, res) {
       recoveryCount,
       recoveryMethod,
 
+      altAiStatus,
+
       catalogueFallbackUsed
     };
 
@@ -2518,7 +3143,8 @@ export default async function handler(req, res) {
 
       discoveryStatus: catalogueFallbackUsed
         ? 'catalogue_fallback'
-        : first.ok
+        : first.ok ||
+            (altAiStatus === 'ok' && results.length)
           ? 'ok'
           : 'gemini_unavailable',
 
@@ -2572,7 +3198,7 @@ export default async function handler(req, res) {
         : null,
 
       model:
-        first.model || null,
+        first.model || altAiModel || null,
 
       fallbackUsed:
         Boolean(first.fallbackUsed),
